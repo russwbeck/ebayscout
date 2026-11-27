@@ -87,8 +87,12 @@ reviews buttonmatcher archived too.
    lot with both links, which is where it shows (2026-11-08).
 2. **Bank-cache phase 2** (both repos): drop the `.pt` banks once the `.npz`
    twins have carried a few deploys (2026-10-25).
-3. **Rotate `PIPELINE_SHARED_SECRET`** (the operator; both services take the
-   new value; 2026-10-25).
+3. ~~**Rotate `PIPELINE_SHARED_SECRET`**~~ — **Done 2026-11-27:** rotated to
+   Secret Manager version 2, mounted via `secretKeyRef` on both `ebay-scout`
+   and `button-inventory` (`button-inventory-sa`), dead env vars
+   (`EBAYSCOUT_YOLO_TEST`, `DRIVE_FOLDER_ID`) and legacy `buybot` triggers
+   removed, and `match_log`/`confirm_log` switched to BigQuery (`button_logs`,
+   rollback: `BUTTONMATCHER_LOG_BACKEND=sheets`).
 4. **The frozen scan's code** (`_run_daily_scan`, `_evaluate_listing`, the
    `?year_crawl` / `?era_crawl` / `?hunt_ids` paths, `scan_log.py`, `hunt_ids.json`)
    still ships; deleting it is the next cleanup if the operator wants it gone.

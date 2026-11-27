@@ -1287,6 +1287,104 @@ def test_db_direct_is_per_crop_and_blank_off_the_pipeline(self=None):
         assert len(row) == len(ml.MATCH_HEADER)
 
 
+# --- the un-fold: a year contributes more than one slogan row -------------------
+
+def _norm(s, min_s=0.15, max_s=0.35):
+    return max(0.0, min(1.0, (s - min_s) / (max_s - min_s)))
+
+
+def _entries(*pairs):
+    return [(raw, phrase, "Football") for raw, phrase in pairs]
+
+
+def test_a_close_sibling_joins_the_board_the_fold_hid():
+    """The whole point: 183 confirmed buttons had their year on the board under a
+    DIFFERENT slogan and so had no row at any depth."""
+    kept = ml.year_slogan_rows(
+        _entries((0.2600, "Penn State and Proud of it"), (0.2544, "Undo EMU")),
+        normalize_fn=_norm, enabled=True)
+    assert [p for _r, p, _t in kept] == ["Penn State and Proud of it", "Undo EMU"]
+
+
+def test_a_distant_sibling_is_not_dragged_in():
+    kept = ml.year_slogan_rows(
+        _entries((0.2600, "Winner"), (0.2000, "Far")),
+        normalize_fn=_norm, enabled=True)
+    assert len(kept) == 1, "0.300 normalized apart is well outside the margin"
+
+
+def test_the_margin_is_read_on_the_normalized_scale():
+    """normalize_slogan stretches [0.15, 0.35] onto [0, 1], so a margin applied
+    to raw cosines would be 5x too permissive — the difference between adding one
+    sibling and adding the whole year."""
+    raws = _entries((0.2600, "Winner"), (0.2450, "Sibling"))   # raw 0.015, norm 0.075
+    assert len(ml.year_slogan_rows(raws, normalize_fn=_norm, enabled=True)) == 2
+    assert len(ml.year_slogan_rows(raws, normalize_fn=_norm, margin=0.015,
+                                     enabled=True)) == 1
+
+
+def test_the_cap_bounds_how_far_a_year_can_open_up():
+    """Years hold 13 to 47 slogans; without a cap a hot year floods the board."""
+    kept = ml.year_slogan_rows(
+        _entries(*[(0.2600 - i * 0.001, f"S{i}") for i in range(10)]),
+        normalize_fn=_norm, enabled=True)
+    assert len(kept) == ml.UNFOLD_CAP
+
+
+def test_the_kill_switch_restores_the_fold_exactly():
+    kept = ml.year_slogan_rows(
+        _entries((0.2600, "Winner"), (0.2544, "Sibling")),
+        normalize_fn=_norm, enabled=False)
+    assert [p for _r, p, _t in kept] == ["Winner"]
+
+
+def test_the_winner_is_the_text_argmax_whatever_the_order_in(kept=None):
+    for order in (((0.25, "B"), (0.26, "A")), ((0.26, "A"), (0.25, "B"))):
+        k = ml.year_slogan_rows(_entries(*order), normalize_fn=_norm,
+                                  enabled=True)
+        assert k[0][1] == "A", order
+
+
+def test_a_tie_breaks_the_same_way_in_both_services():
+    """The two scorers must not disagree about which sibling was kept, or a
+    logged leaderboard stops equalling the live one."""
+    k = ml.year_slogan_rows(_entries((0.26, "Zulu"), (0.26, "Alpha")),
+                              normalize_fn=_norm, enabled=True)
+    assert [p for _r, p, _t in k] == ["Alpha", "Zulu"]
+
+
+def test_a_sibling_never_outranks_its_own_years_winner():
+    """The cost was priced as 'the truth's row lands just under the usurper'.
+    The rarity tiebreaker is worth up to 0.04 while a normalized margin of M is
+    worth only 0.5*M in overall, so at the measured median margin (0.028) a
+    distinctive pun outscores a generic usurper — which would change the #1
+    answer rather than add an option."""
+    rare = {"undo": 1.0, "emu": 1.0}
+    lb = ml.build_leaderboard(
+        [0.2600, 0.2544, 0.2000],
+        {"1992": 0.841, "1980": 0.60},
+        ["1992", "1992", "1980"],
+        ["Penn State and Proud of it", "Undo EMU", "Filler"],
+        ["Football"] * 3,
+        normalize_fn=_norm, tokenize_fn=lambda t: str(t).lower().split(),
+        rarity_fn=lambda w: rare.get(w, 0.0), stopwords=set())
+    assert lb[0]["phrase"] == "Penn State and Proud of it"
+    assert lb[1]["phrase"] == "Undo EMU"
+    assert lb[1]["overall"] > lb[0]["overall"], (
+        "this test is pointless unless the sibling really does score higher")
+    assert ml.rank_of_slogan("1992", "Undo EMU", lb) == 2
+
+
+def test_the_leaderboard_is_unchanged_when_no_sibling_is_close():
+    lb = ml.build_leaderboard(
+        [0.2600, 0.1600], {"1992": 0.8, "1980": 0.6},
+        ["1992", "1980"], ["A", "B"], ["Football"] * 2,
+        normalize_fn=_norm, tokenize_fn=lambda t: [], rarity_fn=lambda w: 0.0,
+        stopwords=set())
+    assert [r["phrase"] for r in lb] == ["A", "B"]
+    assert all("_lead" not in r for r in lb), "the sort helper leaked into the row"
+
+
 def test_learned_detector_columns_flatten_per_lot_and_per_crop():
     lot = {"gen": "g", "conf": 0.4, "count": 3, "layout": "hough",
            "extra": [[500.0, 300.0, 40.0, 0.55, 1.0]]}
@@ -1456,3 +1554,81 @@ def test_a_disabled_logger_queues_nothing():
                             timer_factory=_ManualTimer)
     logger.log_confirmation("k", _crec(1))
     assert logger.pending_confirms == 0 and logger.flush() == 0
+
+
+def test_buttonmatcher_batches_and_flushes_on_health_and_exit():
+    """The wiring in buttonmatcher's main.py, read as source (skipped in a
+    layout without it).  Batched; flushed by the keep-warm /health ping after
+    the startup probe's hydration check; flushed at exit; the log test still
+    writes at once."""
+    import ast
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "main.py")
+    if not os.path.exists(path) or "button-inventory" not in open(path, encoding="utf-8").read():
+        return
+    src = open(path, encoding="utf-8").read()
+    fns = {n.name: ast.unparse(n) for n in ast.walk(ast.parse(src))
+           if isinstance(n, ast.FunctionDef)}
+    assert "batch_confirms=True" in src
+    health = fns["health_check"]
+    assert health.index("if not vectors_loaded") < health.index("_flush_logger()")
+    assert "atexit.register(_flush_logger)" in src
+    assert "_flush_logger()" in fns["internal_logtest"]
+    assert "match_logger.flush()" in fns["_flush_logger"]
+
+
+def test_bigquery_backend_switch_and_worksheet_roundtrip():
+    """BigQueryWorksheet streams rows with insertAll, reads back via queries
+    with pagination, raises on insertErrors, and respects the backend switch."""
+    old = os.environ.get("BUTTONMATCHER_LOG_BACKEND")
+    try:
+        os.environ.pop("BUTTONMATCHER_LOG_BACKEND", None)
+        assert ml.log_backend() == "bigquery"
+        os.environ["BUTTONMATCHER_LOG_BACKEND"] = "sheets"
+        assert ml.log_backend() == "sheets"
+    finally:
+        if old is not None:
+            os.environ["BUTTONMATCHER_LOG_BACKEND"] = old
+        else:
+            os.environ.pop("BUTTONMATCHER_LOG_BACKEND", None)
+
+    calls = []
+
+    def fake_http(method, url, token, payload, timeout):
+        calls.append((method, url, token, payload))
+        if url.endswith("/insertAll"):
+            return {}
+        if method == "POST" and url.endswith("/queries"):
+            return {
+                "jobReference": {"jobId": "j1", "location": "US"},
+                "rows": [{"f": [{"v": "2026-11-27T00:00:00Z"}, {"v": "ok"}]}],
+                "pageToken": "p2",
+            }
+        if method == "GET" and "pageToken=p2" in url:
+            return {"rows": [{"f": [{"v": "2026-11-27T00:01:00Z"}, {"v": None}]}]}
+        raise AssertionError(f"unexpected {method} {url}")
+
+    ws = ml.BigQueryWorksheet("proj-1", "button_logs", "confirm_log",
+                              ["ts", "source"], token_fn=lambda: "tok",
+                              http_fn=fake_http)
+    ws.append_row(["2026-11-27T00:00:00Z", True])
+    assert calls[0][0] == "POST" and calls[0][1].endswith("/tables/confirm_log/insertAll")
+    assert calls[0][3]["rows"] == [{"json": {"ts": "2026-11-27T00:00:00Z", "source": "TRUE"}}]
+
+    vals = ws.get_all_values()
+    assert vals == [
+        ["ts", "source"],
+        ["2026-11-27T00:00:00Z", "ok"],
+        ["2026-11-27T00:01:00Z", ""],
+    ]
+
+    # insertErrors raises so SheetLogger's loss alert triggers
+    bad_ws = ml.BigQueryWorksheet(
+        "proj-1", "button_logs", "confirm_log", ["ts"], token_fn=lambda: "tok",
+        http_fn=lambda *a: {"insertErrors": [{"index": 0, "errors": [{"reason": "invalid"}]}]},
+    )
+    lost = []
+    logger = ml.SheetLogger(bad_ws, bad_ws, service="b",
+                            on_failure=lambda t, a: lost.append((t, a)))
+    logger.log_confirmation("k1", _crec(1))
+    assert len(lost) == 1 and "insertAll rejected" in lost[0][0]

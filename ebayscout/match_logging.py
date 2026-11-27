@@ -1429,3 +1429,180 @@ def _ensure_tab(ss, title, header):
     except Exception:
         pass
     return ws
+
+
+# --- BigQuery logger backend (2026-11-27) ------------------------------------
+# Moves raw match_log and confirm_log telemetry off the shared 60 writes/min
+# Google Sheets quota and into BigQuery (dataset button_logs).  Uses BigQuery's
+# REST API directly via google.auth + urllib.request so no extra package (and no
+# shared base-image rebuild) is needed.  Rollback: BUTTONMATCHER_LOG_BACKEND=sheets.
+
+BQ_DATASET_DEFAULT = "button_logs"
+_BQ_SCOPE = "https://www.googleapis.com/auth/bigquery"
+_BQ_BASE = "https://bigquery.googleapis.com/bigquery/v2"
+_BQ_STREAM_CHUNK = 500
+
+
+def log_backend() -> str:
+    """Where match_log / confirm_log rows go: 'bigquery' (default) or 'sheets'."""
+    v = os.environ.get("BUTTONMATCHER_LOG_BACKEND", "bigquery").strip().lower()
+    return "sheets" if v == "sheets" else "bigquery"
+
+
+def bq_dataset() -> str:
+    return os.environ.get("BUTTONMATCHER_BQ_DATASET", BQ_DATASET_DEFAULT).strip() or BQ_DATASET_DEFAULT
+
+
+def _bq_cell_str(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    return str(v)
+
+
+def _bq_http_json(method, url, token, payload=None, timeout=60):
+    import urllib.error
+    import urllib.request
+
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Authorization": f"Bearer {token}"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", errors="replace")[:400]
+        except Exception:
+            pass
+        raise RuntimeError(f"[{e.code}] BigQuery {method} failed: {body or e.reason}") from e
+
+
+class BigQueryWorksheet:
+    """Drop-in gspread-worksheet adapter backed by a BigQuery table.
+
+    Implements ``append_rows``, ``append_row``, and ``get_all_values`` so
+    ``SheetLogger`` and ``/reference refresh`` work unchanged without touching
+    the Google Sheets write quota.
+    """
+
+    def __init__(self, project, dataset, table, header, *,
+                 token_fn=None, http_fn=None):
+        self._project = str(project).strip()
+        self._dataset = str(dataset).strip()
+        self._table = str(table).strip()
+        self._header = list(header)
+        self._token_fn = token_fn
+        self._http_fn = http_fn or _bq_http_json
+        self._creds = None
+        self._cred_lock = threading.Lock()
+
+    def _token(self):
+        if self._token_fn is not None:
+            return self._token_fn()
+        with self._cred_lock:
+            import google.auth
+            from google.auth.transport.requests import Request
+            if self._creds is None:
+                self._creds, _ = google.auth.default(scopes=[_BQ_SCOPE])
+            if not self._creds.valid:
+                self._creds.refresh(Request())
+            return self._creds.token
+
+    def _row_to_json(self, row):
+        out = {}
+        n = len(row)
+        for i, col in enumerate(self._header):
+            out[col] = _bq_cell_str(row[i] if i < n else "")
+        return out
+
+    def append_rows(self, rows, value_input_option="RAW"):
+        if not rows:
+            return
+        url = (f"{_BQ_BASE}/projects/{self._project}/datasets/{self._dataset}"
+               f"/tables/{self._table}/insertAll")
+        token = self._token()
+        for i in range(0, len(rows), _BQ_STREAM_CHUNK):
+            chunk = rows[i:i + _BQ_STREAM_CHUNK]
+            body = {
+                "kind": "bigquery#tableDataInsertAllRequest",
+                "rows": [{"json": self._row_to_json(r)} for r in chunk],
+            }
+            resp = self._http_fn("POST", url, token, body, 60)
+            errs = resp.get("insertErrors") or []
+            if errs:
+                raise RuntimeError(f"BigQuery insertAll rejected {len(errs)} row(s): {errs[0]}")
+
+    def append_row(self, row, value_input_option="RAW"):
+        self.append_rows([row], value_input_option=value_input_option)
+
+    def get_all_values(self):
+        """Return ``[header, row1, ...]`` ordered by ts, matching gspread."""
+        cols = ", ".join(f"`{c}`" for c in self._header)
+        sql = (f"SELECT {cols} FROM `{self._project}.{self._dataset}.{self._table}` "
+               f"ORDER BY ts")
+        token = self._token()
+        url = f"{_BQ_BASE}/projects/{self._project}/queries"
+        resp = self._http_fn("POST", url, token, {
+            "query": sql,
+            "useLegacySql": False,
+            "maxResults": 10000,
+            "timeoutMs": 60000,
+        }, 120)
+        job_id = (resp.get("jobReference") or {}).get("jobId")
+        location = (resp.get("jobReference") or {}).get("location")
+        out = [list(self._header)]
+
+        def _collect(page):
+            for r in page.get("rows") or []:
+                vals = []
+                for f in r.get("f") or []:
+                    v = f.get("v")
+                    vals.append("" if v is None else str(v))
+                out.append(vals)
+
+        _collect(resp)
+        page_token = resp.get("pageToken")
+        while page_token and job_id:
+            qurl = (f"{_BQ_BASE}/projects/{self._project}/queries/{job_id}"
+                    f"?pageToken={page_token}&maxResults=10000")
+            if location:
+                qurl += f"&location={location}"
+            page = self._http_fn("GET", qurl, token, None, 120)
+            _collect(page)
+            page_token = page.get("pageToken")
+        return out
+
+
+def open_log_bigquery(project=None, dataset=None):
+    """Build (match_ws, confirm_ws) backed by BigQuery tables.  Fail-open:
+    returns (None, None) on auth/config failure so the bot keeps running."""
+    ds = (dataset or bq_dataset()).strip()
+    proj = (project or os.environ.get("BUTTONMATCHER_BQ_PROJECT", "")).strip()
+    try:
+        import google.auth
+        from google.auth.transport.requests import Request
+        creds, adc_proj = google.auth.default(scopes=[_BQ_SCOPE])
+        creds.refresh(Request())
+        if not proj:
+            proj = (adc_proj or "").strip()
+        if not proj:
+            print(">>> MATCH_LOG: open_log_bigquery ABORT — could not determine GCP project.",
+                  flush=True)
+            return None, None
+        mws = BigQueryWorksheet(proj, ds, MATCH_TAB, MATCH_HEADER)
+        cws = BigQueryWorksheet(proj, ds, CONFIRM_TAB, CONFIRM_HEADER)
+        mws._creds = creds
+        cws._creds = creds
+        print(f">>> MATCH_LOG: BigQuery backend ready ({proj}.{ds}.{MATCH_TAB} + {CONFIRM_TAB}).",
+              flush=True)
+        return mws, cws
+    except Exception as e:
+        print(f">>> MATCH_LOG: open_log_bigquery FAILED: {type(e).__name__}: {e}",
+              flush=True)
+        traceback.print_exc()
+        return None, None

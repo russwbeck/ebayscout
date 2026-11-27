@@ -2263,13 +2263,17 @@ def startup() -> None:
     except Exception as exc:
         print(f"!!! STARTUP: Sheets error: {exc}", flush=True)
 
-    # Open the shared match-logging workbook (LOGGER_ID) and build the per-event
-    # SheetLogger. Fail-open: any error disables logging but never blocks the scan.
+    # Open match_log/confirm_log backend: BigQuery by default (2026-11-27),
+    # Sheets with BUTTONMATCHER_LOG_BACKEND=sheets. Fail-open: any error
+    # disables logging but never blocks the scan.
     try:
-        sheets_json   = _get_secret("GOOGLE_SHEETS_JSON")
-        logger_id     = _get_secret("LOGGER_ID")
-        gclient       = sheets_client.get_gspread_client(sheets_json)
-        match_ws, confirm_ws = mlog.open_log_sheets(gclient, logger_id)
+        if mlog.log_backend() == "bigquery":
+            match_ws, confirm_ws = mlog.open_log_bigquery()
+        else:
+            sheets_json   = _get_secret("GOOGLE_SHEETS_JSON")
+            logger_id     = _get_secret("LOGGER_ID")
+            gclient       = sheets_client.get_gspread_client(sheets_json)
+            match_ws, confirm_ws = mlog.open_log_sheets(gclient, logger_id)
         # A Logger row lost for good after the quota retries is posted to the
         # scout channel, the one place the operator reads (match_logging.py).
         _loss_alert = lambda text, attachment=None: notifier.send_logger_loss(
