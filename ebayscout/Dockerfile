@@ -6,7 +6,7 @@
 # pins, and the CLIP ViT-B/32 weights clip.load() reads from the model cache
 # (DECISIONS.md #2, #34). Only the app code is added here, so each new version
 # stores a few MB in Artifact Registry instead of the whole stack.
-FROM us-docker.pkg.dev/project-60d488c5-9c8e-4acc-aac/gcr.io/button-base:20261018
+FROM us-docker.pkg.dev/project-60d488c5-9c8e-4acc-aac/gcr.io/button-base:20261127
 
 WORKDIR /app
 
