@@ -115,6 +115,7 @@ byte-identical in buttonmatcher (`CLAUDE.md`).
 | `seen_items.py` | The GCS-backed dedup store (`seen_items.json`, `hunt_ids.json`, the scan-log blobs) |
 | `seller_listings.py` | `/crawl seller`: one seller's Penn State listings into the Logger |
 | `shipping_backfill.py` | `/crawl shipping`: fills shipping on existing `price_log` rows |
+| `sold_check.py` | Daily (end of `/run-scan`) + `/crawl sold`: checks unsettled `price_log` item IDs via Trading API `GetItem` and logs `kind=sold` rows (`source=sold_check`) |
 | `title_recovery.py` | `/crawl titles` (2026-11-11): looks up on eBay the titles of lots already handed over, from buttonmatcher's saved hand-off log lines, and writes `ebay_scout/titles.json` for buttonmatcher's `tools/ebay_triage.py`. Lookups only; the seller is not written |
 | `purchases.py` | `/crawl purchases`: the operator's own eBay purchases into the Logger |
 | `price_log.py` | Shared. The `price_log` tab |
@@ -139,8 +140,9 @@ byte-identical in buttonmatcher (`CLAUDE.md`).
 `_scheduler_token_ok`, `_run_scan_authorized` (auth); `run_scan` (the daily entry);
 `handle_crawl_command` (the slash command) and `/internal/crawl`; `_run_crawl` (search, seen/relist
 filter, handoff loop, summary); `_handoff_lot_to_buttonmatcher`; `_log_handoff_rows`,
-`_relist_index`; `_start_seller_pull` / `_start_shipping_backfill` / `_start_purchases_pull` and
-their `/internal/*` routes; `startup`; and, frozen, `_run_daily_scan`, `_evaluate_listing`.
+`_relist_index`; `_start_seller_pull` / `_start_shipping_backfill` / `_start_sold_check` /
+`_start_purchases_pull` and their `/internal/*` routes; `startup`; and, frozen, `_run_daily_scan`,
+`_evaluate_listing`.
 
 ## Switches
 
@@ -150,6 +152,7 @@ Every environment variable this service's own code reads (grep of `os.environ` /
 | Variable | Default | What it does |
 |---|---|---|
 | `EBAYSCOUT_SKIP_RELISTS` | on | Skip lots recognised as relists. `0`: hand them over again |
+| `EBAYSCOUT_SOLD_CHECK` | on | Daily sold-status check via Trading API `GetItem` at the end of `/run-scan`. `0`: off |
 | `DAILY_PIPELINE_FEED` | on | The daily run hands lots to buttonmatcher. `0`: the frozen CLIP scan |
 | `BUTTONMATCHER_URL` | buttonmatcher's Cloud Run URL (`yolo_test.py`) | Where the handoff goes |
 | `PIPELINE_SHARED_SECRET` | empty | The secret sent as `X-Pipeline-Secret` to buttonmatcher, and accepted from the operator on `/run-scan` and `/test-clip` |
@@ -186,6 +189,7 @@ buttonmatcher's `REFERENCE.md` has the full table; this service's part:
 | Path | What | Access |
 |---|---|---|
 | `ebay_scout/seen_items.json` | Item ids already handed over (dedup) | R/W |
+| `ebay_scout/sold_watch.json` | Sold-check state per item id (`active`, `sold_final`, `ended_unsold`, `gone`, `quantity_sold`) | R/W |
 | `ebay_scout/hunt_ids.json` | Item ids for `?hunt_ids` (frozen scan) | R |
 | `ebay_scout/ondemand2_state.json` | Whether `/crawl` has made its first run | R/W |
 | `ebay_scout/title_jobs.txt` | buttonmatcher's `EBAY_LOT: <item> -> Scout job <job>` log lines, saved by the operator from Cloud Logging | R (`/crawl titles`) |

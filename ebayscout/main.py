@@ -43,6 +43,7 @@ from . import scan_log
 from . import seen_items
 from . import seller_listings
 from . import shipping_backfill
+from . import sold_check
 from . import title_recovery
 from . import confusable_slogans as cfs
 from . import edition_twins as edt
@@ -464,6 +465,8 @@ def run_scan():
         dry = config.DRY_RUN if dry_run_param is None else dry_run_param
         if purchases_day and plain_run and not dry:
             _pull_purchases(purchases.MAX_DAYS, scheduled=True)
+        if plain_run and not dry and config.SOLD_CHECK_ENABLED:
+            _check_sold_items(scheduled=True)
     finally:
         _scan_lock.release()
 
@@ -526,6 +529,9 @@ def handle_crawl_command(ack, body):
     if shipping_backfill.parse_command(raw):
         _start_shipping_backfill(ack)
         return
+    if sold_check.parse_command(raw):
+        _start_sold_check(ack)
+        return
     is_seller, seller = seller_listings.parse_command(raw)
     if is_seller:
         _start_seller_pull(ack, seller)
@@ -543,9 +549,10 @@ def handle_crawl_command(ack, body):
         n = int(raw)
     except ValueError:
         ack(f"Usage: `/crawl <N>` — N = how many lots to search (1–{cap}). "
-            f"Example: `/crawl 800`.  Or `/crawl seller <username>` to pull one "
-            f"seller's Penn State prices into the Logger sheet, "
-            f"or `/crawl purchases` to pull your own last 90 days of eBay "
+            f"Example: `/crawl 800`.  Or `/crawl sold` to check unsettled "
+            f"`price_log` listings for sales, `/crawl seller <username>` to "
+            f"pull one seller's Penn State prices into the Logger sheet, "
+            f"`/crawl purchases` to pull your own last 90 days of eBay "
             f"purchases into it, or `/crawl titles` to look up the titles of "
             f"lots already handed over.")
         return
@@ -691,6 +698,28 @@ def _start_shipping_backfill(ack) -> None:
     threading.Thread(target=_kick, daemon=True).start()
 
 
+def _start_sold_check(ack) -> None:
+    """`/crawl sold`: ack now, check unsettled price_log listings inside
+    /internal/sold (sold_check.py)."""
+    ack("🏷️ Checking unsettled `price_log` listings on eBay for sales — "
+        "runs in the background; a summary posts here when it's done.")
+
+    def _kick():
+        base    = _SERVICE_URL if _SERVICE_URL else "http://localhost:8080"
+        headers = {"X-Internal-Secret": _INTERNAL_SECRET}
+        try:
+            requests.post(f"{base}/internal/sold", headers=headers, timeout=3500)
+        except Exception as exc:
+            print(f"!!! SOLD CHECK: internal kick failed: {exc}", flush=True)
+            try:
+                notifier.send_warning(_slack_token, _channel_id,
+                                      f"/crawl sold failed to start: {exc}")
+            except Exception:
+                pass
+
+    threading.Thread(target=_kick, daemon=True).start()
+
+
 @flask_app.route("/internal/titles", methods=["POST"])
 def internal_titles():
     """Look up the titles of lots already handed to buttonmatcher
@@ -826,6 +855,144 @@ def _backfill_shipping() -> dict:
         return {"status": "failed", "error": error}
     return {"status": "ok", "items": items, "filled_items": filled_items,
             "filled_rows": filled_rows, "no_quote": no_quote, "unavailable": unavailable}
+
+
+@flask_app.route("/internal/sold", methods=["POST"])
+def internal_sold():
+    """Check unsettled price_log listings for sales via Trading API GetItem
+    (sold_check.py), synchronously in this request.
+    Auth: per-startup X-Internal-Secret header."""
+    if not _internal_request_ok(request):
+        return jsonify({"status": "forbidden"}), 403
+    result = _check_sold_items(scheduled=False)
+    return jsonify(result), (500 if result["status"] == "failed" else 200)
+
+
+def _check_sold_items(scheduled=False) -> dict:
+    """Check unsettled price_log listings via Trading API GetItem, log new
+    sales to price_log, persist watch state to GCS, and post a Slack summary.
+    Never raises: a failed check must not fail the 9 AM scan."""
+    from google.cloud import storage
+    from . import ebay_client
+
+    sc = sold_check
+    checked = ended_unsold = active = unavailable = 0
+    sales: list[dict] = []
+    error = None
+    watch: dict = {}
+    watch_blob = None
+    watch_dirty = False
+    today = datetime.date.today()
+    today_str = today.isoformat()
+
+    try:
+        try:
+            token = _get_secret("EBAY_USER_TOKEN")
+        except Exception as exc:
+            if scheduled:
+                print(">>> SOLD CHECK: EBAY_USER_TOKEN not set — daily check skipped.",
+                      flush=True)
+                return {"status": "skipped", "reason": "no EBAY_USER_TOKEN"}
+            raise RuntimeError("the EBAY_USER_TOKEN secret is not set up yet "
+                               "(DEPLOY.md, \"EBAY_USER_TOKEN\")") from exc
+
+        bucket = storage.Client().bucket(config.BUCKET_NAME)
+        watch_blob = bucket.blob(sc.WATCH_BLOB)
+        if watch_blob.exists():
+            try:
+                watch = json.loads(watch_blob.download_as_text()) or {}
+            except Exception as exc:
+                print(f"!!! SOLD CHECK: corrupt {sc.WATCH_BLOB}, starting fresh: {exc}",
+                      flush=True)
+                watch = {}
+
+        gclient = sheets_client.get_gspread_client(_get_secret("GOOGLE_SHEETS_JSON"))
+        ws = price_log.open_price_sheet(gclient, _get_secret("LOGGER_ID"))
+        if ws is None:
+            raise RuntimeError("price_log could not be opened")
+        plog = price_log.PriceLogger(
+            ws, on_failure=lambda text, _att: notifier.send_warning(
+                _slack_token, _channel_id, text))
+
+        cols = ws.batch_get(sc.ranges())
+        candidates = sc.extract_candidates(cols, watch, today)
+        print(f">>> SOLD CHECK: {len(candidates)} unsettled listing(s) to check.",
+              flush=True)
+
+        for n, (eid, cand) in enumerate(candidates, 1):
+            checked += 1
+            try:
+                status = ebay_client.get_item_status(token, eid)
+            except sc.ItemUnavailable as exc:
+                if "token" in str(exc).lower():
+                    raise                    # a bad token fails every item: stop
+                unavailable += 1
+                prev_sold = int((watch.get(eid) or {}).get("quantity_sold") or 0)
+                watch[eid] = {
+                    "status": "gone",
+                    "quantity_sold": prev_sold,
+                    "last_checked": today_str,
+                }
+                watch_dirty = True
+                continue
+            except Exception as exc:
+                print(f"!!! SOLD CHECK: {eid}: {type(exc).__name__}: {exc}",
+                      flush=True)
+                unavailable += 1
+                continue
+
+            action, rows, new_state, info = sc.evaluate_item(
+                eid, cand, status, watch.get(eid), today)
+            if action == "sold":
+                if rows:
+                    res = plog.log_sale(rows, eid)
+                    if res.get("status") != "written":
+                        print(f"!!! SOLD CHECK: price_log write failed for {eid}; "
+                              f"will retry next run.", flush=True)
+                        continue
+                sales.append(info)
+            elif action == "ended_unsold":
+                ended_unsold += 1
+            else:
+                active += 1
+
+            watch[eid] = new_state
+            watch_dirty = True
+            if n % 100 == 0:
+                print(f">>> SOLD CHECK: {n}/{len(candidates)} checked "
+                      f"({len(sales)} sold)", flush=True)
+    except Exception as exc:
+        traceback.print_exc()
+        error = f"{type(exc).__name__}: {exc}"
+    finally:
+        if watch_dirty and watch_blob is not None:
+            try:
+                watch_blob.upload_from_string(
+                    json.dumps(watch, indent=1), content_type="application/json")
+            except Exception as exc:
+                print(f"!!! SOLD CHECK: failed to save {sc.WATCH_BLOB}: {exc}",
+                      flush=True)
+
+    print(f">>> SOLD CHECK: checked={checked} sold={len(sales)} "
+          f"ended_unsold={ended_unsold} active={active} "
+          f"unavailable={unavailable} error={error}", flush=True)
+    if not scheduled or sales or error or checked > 0:
+        try:
+            notifier.send_text(_slack_token, _channel_id, sc.summary_text(
+                checked, sales, ended_unsold, active, unavailable,
+                error=error, scheduled=scheduled))
+        except Exception as exc:
+            print(f"!!! SOLD CHECK: Slack summary failed: {exc}", flush=True)
+    if error:
+        return {"status": "failed", "error": error}
+    return {
+        "status": "ok",
+        "checked": checked,
+        "sold": len(sales),
+        "ended_unsold": ended_unsold,
+        "active": active,
+        "unavailable": unavailable,
+    }
 
 
 @flask_app.route("/internal/purchases", methods=["POST"])

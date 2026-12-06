@@ -101,6 +101,28 @@ reviews buttonmatcher archived too.
 
 ---
 
+## 2026-12-06 — automatic daily sold check (`sold_check.py`, `/crawl sold`)
+
+Runs at the end of the plain daily 9 AM `/run-scan` (off switch:
+`EBAYSCOUT_SOLD_CHECK=0`) and on demand via `/crawl sold` (`/internal/sold`).
+
+- Reads unsettled `ebay_id`s from `price_log` (last 90 days, all sellers
+  including the operator's own), inherits confirmed buttons across
+  `relist-of-<earlier_id>` links, and checks each via Trading API `GetItem`
+  (`ebay_client.get_item_status`, using `EBAY_USER_TOKEN`).
+- Persists lightweight check state in GCS (`ebay_scout/sold_watch.json`) so
+  `ended_unsold`, `sold_final`, and `gone` items are never re-polled, and
+  multi-quantity active listings only log when `QuantitySold` increases.
+- Writes `kind=sold`, `source=sold_check` rows to `price_log`: button-level
+  even-split rows for confirmed lots, or a single lot-level row (blank
+  year/slogan/price_per_button) for unconfirmed `handoff`/`seller` lots.
+  Never overwrites a human/better sale (`scout_sold`, `purchase`); a later
+  `/scout sold` or `email_sales` entry supersedes `sold_check` automatically.
+- Best Offer sales (`BestOfferCount > 0`) are tagged `price_basis=ebay_best_offer_ask`
+  and flagged in the `#ebay-checker` summary.
+
+---
+
 ## 2026-11-11 — `tools/email_sales.py`: the monthly email pull, in the repo
 
 The operator's 1st-of-the-month reminder asks for a Gmail Takeout `.mbox` of
