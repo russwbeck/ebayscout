@@ -38,6 +38,7 @@ from . import yolo_test
 from . import normalize
 from . import price_log
 from . import purchases
+from . import email_ingest
 from . import relists
 from . import scan_log
 from . import seen_items
@@ -477,6 +478,71 @@ def run_scan():
         "limit":       limit,
         "remaining":   remaining,   # chunk mode: unseen listings left (0 = done)
     }), 200
+
+
+@flask_app.route("/email-ingest", methods=["POST"])
+def email_ingest_route():
+    """Receive monthly eBay sale, label and purchase emails from the operator's
+    Google Apps Script trigger, write new rows to BigQuery
+    (``button_logs.email_sales`` and ``button_logs.email_purchases``), link
+    unambiguous sales with known ``ebay_id``s into ``price_log``, and post a
+    summary to Slack.
+
+    Auth: ``X-Pipeline-Secret`` header (``_operator_request_ok``).
+    Runs synchronously inside this request so Cloud Run keeps CPU allocated.
+    """
+    if not _operator_request_ok(request):
+        return jsonify({"status": "forbidden"}), 403
+
+    payload = request.get_json(silent=True) or {}
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return jsonify({"status": "error", "error": "messages must be a JSON list"}), 400
+
+    month = str(payload.get("month") or "").strip()
+    dry_run = bool(payload.get("dry_run", False))
+    notify_slack = payload.get("notify_slack")
+    if notify_slack is None:
+        notify_slack = not dry_run
+
+    result = {"status": "failed", "month": month, "dry_run": dry_run}
+    error = None
+    try:
+        bq_client = email_ingest.open_bq_client()
+
+        price_rows = []
+        price_logger = None
+        try:
+            gclient = sheets_client.get_gspread_client(_get_secret("GOOGLE_SHEETS_JSON"))
+            ws = price_log.open_price_sheet(gclient, _get_secret("LOGGER_ID"))
+            if ws is not None:
+                price_rows = ws.get_all_values()
+                price_logger = price_log.PriceLogger(ws)
+        except Exception as exc:
+            print(f"!!! EMAIL_INGEST: price_log lookup skipped: {type(exc).__name__}: {exc}",
+                  flush=True)
+
+        result = email_ingest.run_ingest(
+            messages,
+            month=month,
+            dry_run=dry_run,
+            bq_client=bq_client,
+            price_rows=price_rows,
+            price_logger=price_logger,
+        )
+    except Exception as exc:
+        traceback.print_exc()
+        error = f"{type(exc).__name__}: {exc}"
+        result = {"status": "failed", "month": month, "dry_run": dry_run, "error": error}
+
+    if notify_slack:
+        try:
+            notifier.send_text(_slack_token, _channel_id,
+                               email_ingest.summary_text(result, error=error))
+        except Exception as exc:
+            print(f"!!! EMAIL_INGEST: Slack summary failed: {exc}", flush=True)
+
+    return jsonify(result), (500 if error else 200)
 
 
 @flask_app.route("/health", methods=["GET"])

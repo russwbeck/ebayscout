@@ -231,32 +231,62 @@ def join_sales(sales, labels):
     return rows, unique
 
 
+def _parse_msg_date(raw):
+    """ISO date (YYYY-MM-DD) from an RFC 2822 or ISO-8601 message Date header."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if re.match(r"^\d{4}-\d{2}-\d{2}", s):
+        return s[:10]
+    try:
+        return email.utils.parsedate_to_datetime(s).date().isoformat()
+    except (TypeError, ValueError):
+        return ""
+
+
+def parse_records(records):
+    """Sales, labels (forwarded copies dropped) and purchase orders from an
+    iterable of dicts: ``{"subject", "html", "message_id", "date"}``."""
+    sales, labels, orders, seen_sales, seen_labels, seen_orders = [], [], [], set(), set(), set()
+    for rec in records or ():
+        subject = decode_header(rec.get("subject") or "")
+        source = rec.get("html") or ""
+        lines = html_lines(source)
+        ref = rec.get("message_id")
+        if subject.startswith("You made the sale"):
+            sale = parse_sale(lines)
+            if sale and (ref is None or ref not in seen_sales):
+                if ref is not None:
+                    seen_sales.add(ref)
+                sales.append(sale)
+        elif "shipping label is ready" in subject:
+            label = parse_label(lines)
+            key = tuple(sorted(i["item"] for i in label["items"]))
+            if label["items"] and key not in seen_labels:
+                seen_labels.add(key)
+                labels.append(label)
+        elif subject.startswith("Order confirmed"):
+            order = parse_order(lines, source)
+            if order["items"] and (ref is None or ref not in seen_orders):
+                if ref is not None:
+                    seen_orders.add(ref)
+                order["date"] = _parse_msg_date(rec.get("date"))
+                orders.append(order)
+    return sales, labels, orders
+
+
 def read_mboxes(paths):
     """Sales, labels (forwarded copies dropped) and purchase orders from mboxes."""
-    sales, labels, orders, seen_sales, seen_labels = [], [], [], set(), set()
-    for path in paths:
-        for msg in mailbox.mbox(path):
-            subject = decode_header(msg["Subject"])
-            source = _html_part(msg)
-            lines = html_lines(source)
-            if subject.startswith("You made the sale"):
-                sale = parse_sale(lines)
-                ref = msg["Message-ID"]
-                if sale and ref not in seen_sales:
-                    seen_sales.add(ref)
-                    sales.append(sale)
-            elif "shipping label is ready" in subject:
-                label = parse_label(lines)
-                key = tuple(sorted(i["item"] for i in label["items"]))
-                if label["items"] and key not in seen_labels:
-                    seen_labels.add(key)
-                    labels.append(label)
-            elif subject.startswith("Order confirmed"):
-                order = parse_order(lines, source)
-                if order["items"]:
-                    order["date"] = email.utils.parsedate_to_datetime(msg["Date"]).date().isoformat()
-                    orders.append(order)
-    return sales, labels, orders
+    def _iter():
+        for path in paths:
+            for msg in mailbox.mbox(path):
+                yield {
+                    "subject": msg["Subject"] or "",
+                    "html": _html_part(msg),
+                    "message_id": msg["Message-ID"],
+                    "date": msg["Date"] or "",
+                }
+    return parse_records(_iter())
 
 
 def main(argv=None):
