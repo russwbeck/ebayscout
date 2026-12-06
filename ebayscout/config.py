@@ -333,6 +333,12 @@ DAILY_PIPELINE_FEED = os.environ.get("DAILY_PIPELINE_FEED", "1").strip().lower()
 # run daily increments are just the day's new listings; this caps the first run.
 DAILY_PIPELINE_N = 1000
 
+# Daily sold-status check at the end of /run-scan (sold_check.py, 2026-12-06).
+# Checks unsettled price_log item IDs via Trading API GetItem and writes
+# kind=sold rows when a sale is observed. Set EBAYSCOUT_SOLD_CHECK=0 to turn off.
+SOLD_CHECK_ENABLED = os.environ.get("EBAYSCOUT_SOLD_CHECK", "1").strip().lower() not in (
+    "0", "false", "no", "off")
+
 # --- Year-augmented deep-crawl terms (on-demand /run-scan?year_crawl=1) ---
 # Base terms that get a year appended (e.g. "Penn State button 1982") for each
 # needed year. "Central Counties Bank" is omitted — it's yearless and covered by

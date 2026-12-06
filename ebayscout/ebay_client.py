@@ -456,6 +456,22 @@ def get_item_shipping(user_token: str, item_id: str):
     return sb.parse_item(resp.text)
 
 
+def get_item_status(user_token: str, item_id: str) -> dict:
+    """Sold/ended status and price metadata for ``item_id``, live or ended
+    (Trading API GetItem; sold_check.parse_item_status).
+
+    Raises on an HTTP error, and ``sold_check.ItemUnavailable`` when eBay
+    answers with Ack=Failure.  The user token goes to eBay only, never printed.
+    """
+    from . import sold_check as sc
+
+    resp = requests.post(config.EBAY_TRADING_URL,
+                         data=sc.request_xml(user_token, item_id).encode("utf-8"),
+                         headers=sc.request_headers(user_token), timeout=30)
+    resp.raise_for_status()
+    return sc.parse_item_status(resp.text)
+
+
 def get_item_pictures(client_id: str, client_secret: str, item_id: str) -> list[str]:
     """
     Fetch the primary + additional image URLs for a listing via Browse getItem.
