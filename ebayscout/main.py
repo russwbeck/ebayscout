@@ -23,7 +23,7 @@ import uuid
 from collections import Counter
 
 import requests
-from flask import Flask, request, jsonify
+from flask import Flask, Response, request, jsonify
 from google.cloud import secretmanager
 from slack_bolt import App
 from slack_bolt.adapter.flask import SlackRequestHandler
@@ -526,6 +526,28 @@ def sync_sets():
     if status == "failed":
         return jsonify(result), 500
     return jsonify(result), 200
+
+
+@flask_app.route("/website-sets/photo/<season>.jpg", methods=["GET"])
+def website_sets_photo(season):
+    """Serve the cached high-res primary listing photo for one season set
+    from GCS (``ebay_scout/website_sets/<season>.jpg``).
+
+    Public read-only endpoint for WordPress / Claude / browser previews:
+    accepts ONLY a strict four-digit season year (1900-2099), reads ONLY from
+    ``website_sets.PHOTO_GCS_PREFIX``, and never loads CLIP.
+    """
+    if not website_sets.is_valid_season(season):
+        return jsonify({"error": "invalid season"}), 400
+    data, content_type = website_sets.load_photo_from_gcs(config.BUCKET_NAME, season)
+    if data is None:
+        return jsonify({"error": "not found"}), 404
+    return Response(
+        data,
+        status=200,
+        mimetype=content_type or "image/jpeg",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 @flask_app.route("/health", methods=["GET"])
@@ -1033,6 +1055,8 @@ def _sync_website_sets(
     skipped: list[str] = []
     diff: dict | None = None
     listings_fetched = 0
+    photos_updated: list[str] = []
+    photos_failed: list[str] = []
     error: str | None = None
 
     try:
@@ -1063,6 +1087,16 @@ def _sync_website_sets(
                 f"eBay returned {listings_fetched} active listing(s) for {seller}, "
                 f"but 0 matched season-set title rules; `{website_sets.TAB}` left unchanged."
             )
+
+        if not dry_run:
+            photos_updated, photos_failed = website_sets.sync_photos_to_gcs(
+                config.BUCKET_NAME,
+                ebay_rows,
+                config.SERVICE_BASE_URL,
+                raw_photo_by_season=website_sets.raw_photo_by_season(items),
+            )
+            print(f">>> WEBSITE SETS PHOTOS: updated={len(photos_updated)} "
+                  f"failed={len(photos_failed)}", flush=True)
 
         if spreadsheet_id:
             gclient = sheets_client.get_gspread_client(_get_secret("GOOGLE_SHEETS_JSON"))
@@ -1115,6 +1149,8 @@ def _sync_website_sets(
         "listings_fetched": listings_fetched,
         "seasons": len(rows),
         "skipped_count": len(skipped),
+        "photos_updated": photos_updated,
+        "photos_failed": photos_failed,
         "website_needs_update": bool(diff and diff.get("website_needs_update")),
         "changes": diff,
     }

@@ -37,6 +37,7 @@ import datetime
 import math
 import re
 import time
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from . import price_log
@@ -56,6 +57,7 @@ HEADER = [
     "Example title",
     "eBay URL",
     "Last checked",
+    "Photo URL",
 ]
 
 COL_SEASON = 0
@@ -65,6 +67,14 @@ COL_LISTINGS = 3
 COL_EXAMPLE_TITLE = 4
 COL_EBAY_URL = 5
 COL_LAST_CHECKED = 6
+COL_PHOTO_URL = 7
+
+PHOTO_GCS_PREFIX = "ebay_scout/website_sets/"
+MAX_PHOTO_BYTES = 15 * 1024 * 1024   # 15 MB safety cap per downloaded listing photo
+_ALLOWED_PHOTO_HOSTS = ("ebayimg.com", "ebaystatic.com")
+_SEASON_RE = re.compile(r"^(?:19|20)\d{2}$")
+_EBAY_IMG_SIZE_RE = re.compile(r"/s-l\d+\.(?:jpe?g|png|webp)$", re.IGNORECASE)
+_EBAY_PHOTO_ID_RE = re.compile(r"/images/g/([^/?#]+)/")
 
 # Browse item_summary/search requires a query or category_ids alongside the
 # sellers:{...} filter.  Running these terms restricted to the seller and
@@ -188,20 +198,79 @@ def _listing_url(item: dict) -> str:
     return f"https://www.ebay.com/itm/{num}" if num else ""
 
 
+def is_valid_season(season: str | None) -> bool:
+    """True only for a strict four-digit season year (1900-2099)."""
+    return bool(_SEASON_RE.fullmatch(str(season or "").strip()))
+
+
+def photo_blob_name(season: str) -> str:
+    """GCS object path for one season's cached primary photo."""
+    if not is_valid_season(season):
+        raise ValueError(f"invalid season: {season!r}")
+    return f"{PHOTO_GCS_PREFIX}{season}.jpg"
+
+
+def hosted_photo_url(service_base_url: str, season: str) -> str:
+    """Public URL on this Cloud Run service serving one season's cached .jpg."""
+    if not is_valid_season(season):
+        raise ValueError(f"invalid season: {season!r}")
+    return f"{service_base_url.rstrip('/')}/website-sets/photo/{season}.jpg"
+
+
+def high_res_photo_url(url: str | None) -> str:
+    """Upgrade an eBay CDN thumbnail URL (e.g. ``s-l225.jpg``) to ``s-l1600.jpg``."""
+    u = str(url or "").strip()
+    if not u:
+        return ""
+    if is_allowed_photo_url(u):
+        return _EBAY_IMG_SIZE_RE.sub("/s-l1600.jpg", u)
+    return u
+
+
+def photo_id_from_url(url: str | None) -> str:
+    """Extract eBay's stable image ID from ``.../images/g/<id>/...``, or ``""``."""
+    m = _EBAY_PHOTO_ID_RE.search(str(url or ""))
+    return m.group(1) if m else ""
+
+
+def is_allowed_photo_url(url: str | None) -> bool:
+    """True only for ``https://`` URLs hosted on eBay's image CDNs."""
+    u = str(url or "").strip()
+    if not u:
+        return False
+    parsed = urlparse(u)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    return any(host == h or host.endswith("." + h) for h in _ALLOWED_PHOTO_HOSTS)
+
+
+def extract_primary_photo(item: dict) -> tuple[str, str]:
+    """Return ``(high_res_url, raw_url)`` for one Browse item summary."""
+    raw = str((item.get("image") or {}).get("imageUrl") or "").strip()
+    if not raw:
+        thumbs = item.get("thumbnailImages") or []
+        if thumbs:
+            raw = str((thumbs[0] or {}).get("imageUrl") or "").strip()
+    if not raw:
+        return "", ""
+    return high_res_photo_url(raw), raw
+
+
 def build_rows(items: list[dict], checked_at: str) -> tuple[list[list], list[str]]:
     """Group Browse item summaries into sorted ``Website Sets`` rows + skipped titles.
 
     Returns ``(rows, skipped_titles)`` where each row is in ``HEADER`` order:
-      ``[Season, Status, Lowest price, Listings, Example title, eBay URL, Last checked]``
+      ``[Season, Status, Lowest price, Listings, Example title, eBay URL, Last checked, Photo URL]``
 
     Grouping rules:
     - One row per four-digit season, sorted ascending.
     - ``available`` (complete) wins over ``partial``.
     - ``Lowest price`` is the lowest finite price in the season group (or ``""``).
     - ``Listings`` is the count of matching eBay listings for that season.
-    - ``Example title`` and ``eBay URL`` come from the first listing matching the
-      season's winning status (so an ``available`` season always links to a
-      complete set).
+    - ``Example title``, ``eBay URL``, and ``Photo URL`` come from the first
+      listing matching the season's winning status (so an ``available`` season
+      always links to and pictures a complete set).
     """
     groups: dict[str, list[dict]] = {}
     skipped: list[str] = []
@@ -215,11 +284,14 @@ def build_rows(items: list[dict], checked_at: str) -> tuple[list[list], list[str
             continue
         season, status = parsed
         price = _parse_price((item.get("price") or {}).get("value"))
+        hi_photo, raw_photo = extract_primary_photo(item)
         groups.setdefault(season, []).append({
             "status": status,
             "price": price,
             "title": title,
             "url": _listing_url(item),
+            "photo_url": hi_photo,
+            "raw_photo_url": raw_photo,
         })
 
     rows: list[list] = []
@@ -238,9 +310,172 @@ def build_rows(items: list[dict], checked_at: str) -> tuple[list[list], list[str
             rep["title"],
             rep["url"],
             checked_at,
+            rep["photo_url"],
         ])
 
     return rows, skipped
+
+
+def raw_photo_by_season(items: list[dict]) -> dict[str, str]:
+    """Map each matched season to the raw (un-upgraded) Browse photo URL of its
+    representative listing, used as a fallback if ``s-l1600.jpg`` fails."""
+    groups: dict[str, list[tuple[str, str]]] = {}
+    for item in items:
+        parsed = parse_title(item.get("title"))
+        if parsed is None:
+            continue
+        season, status = parsed
+        _, raw_url = extract_primary_photo(item)
+        groups.setdefault(season, []).append((status, raw_url))
+    out: dict[str, str] = {}
+    for season, entries in groups.items():
+        has_complete = any(st == STATUS_AVAILABLE for st, _ in entries)
+        target = STATUS_AVAILABLE if has_complete else STATUS_PARTIAL
+        rep_url = next((u for st, u in entries if st == target), entries[0][1])
+        if rep_url:
+            out[season] = rep_url
+    return out
+
+
+def download_photo(url: str, fallback_url: str = "", timeout: int = 20) -> tuple[bytes, str]:
+    """Download one eBay listing photo (capped at ``MAX_PHOTO_BYTES``).
+
+    Tries ``url`` (typically upgraded ``s-l1600.jpg``) and falls back to
+    ``fallback_url`` if the upgraded size fails.  Refuses non-eBay / non-HTTPS
+    URLs and oversized or non-image responses.
+    """
+    import requests
+
+    candidates = [u for u in (url, fallback_url) if u]
+    if not candidates:
+        raise ValueError("no photo URL provided")
+    # Deduplicate while preserving order
+    seen: set[str] = set()
+    unique = [u for u in candidates if not (u in seen or seen.add(u))]
+
+    last_exc: Exception | None = None
+    for candidate in unique:
+        if not is_allowed_photo_url(candidate):
+            last_exc = ValueError(f"disallowed photo URL host: {candidate}")
+            continue
+        try:
+            with requests.get(candidate, stream=True, timeout=timeout) as resp:
+                resp.raise_for_status()
+                ctype = (resp.headers.get("Content-Type") or "image/jpeg").split(";", 1)[0].strip().lower()
+                if not ctype.startswith("image/"):
+                    raise ValueError(f"unexpected Content-Type {ctype!r} for {candidate}")
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_PHOTO_BYTES:
+                        raise ValueError(f"photo exceeds {MAX_PHOTO_BYTES} bytes: {candidate}")
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+                if not data:
+                    raise ValueError(f"empty photo body from {candidate}")
+                return data, ctype
+        except Exception as exc:
+            last_exc = exc
+            continue
+    raise RuntimeError(f"photo download failed: {last_exc}") from last_exc
+
+
+def sync_photos_to_gcs(
+    bucket_name: str,
+    rows: list[list],
+    service_base_url: str,
+    *,
+    storage_client=None,
+    raw_photo_by_season: dict[str, str] | None = None,
+    download_fn=None,
+) -> tuple[list[str], list[str]]:
+    """Ensure each season in ``rows`` has its primary `.jpg` cached in GCS and
+    point ``row[COL_PHOTO_URL]`` at ``/website-sets/photo/<season>.jpg``.
+
+    Skips re-downloading when the existing GCS blob already carries the same
+    eBay ``photo_id`` (or ``source_url``) in its metadata.  A single photo
+    download failure logs a warning and leaves that row's eBay URL intact
+    rather than aborting the whole sync.
+
+    Returns ``(updated_seasons, failed_seasons)``.
+    """
+    if storage_client is None:
+        from google.cloud import storage
+        storage_client = storage.Client()
+    downloader = download_fn or download_photo
+    raw_map = raw_photo_by_season or {}
+    bucket = storage_client.bucket(bucket_name)
+
+    updated: list[str] = []
+    failed: list[str] = []
+
+    for row in rows:
+        season = str(row[COL_SEASON]).strip() if len(row) > COL_SEASON else ""
+        src_url = str(row[COL_PHOTO_URL]).strip() if len(row) > COL_PHOTO_URL else ""
+        if not is_valid_season(season) or not src_url:
+            continue
+
+        target_url = hosted_photo_url(service_base_url, season)
+        if src_url == target_url:
+            continue
+
+        blob = bucket.blob(photo_blob_name(season))
+        pid = photo_id_from_url(src_url)
+
+        # Check if GCS already has this exact photo so unchanged seasons cost 0 downloads
+        already_current = False
+        try:
+            if blob.exists():
+                blob.reload()
+                meta = blob.metadata or {}
+                if (pid and meta.get("photo_id") == pid) or (meta.get("source_url") == src_url):
+                    already_current = True
+        except Exception as exc:
+            print(f"!!! WEBSITE SETS PHOTO: metadata check failed for {season}: {exc}",
+                  flush=True)
+
+        if already_current:
+            row[COL_PHOTO_URL] = target_url
+            continue
+
+        try:
+            data, ctype = downloader(src_url, raw_map.get(season, ""))
+            blob.metadata = {
+                "season": season,
+                "photo_id": pid,
+                "source_url": src_url,
+            }
+            blob.upload_from_string(data, content_type=ctype)
+            row[COL_PHOTO_URL] = target_url
+            updated.append(season)
+        except Exception as exc:
+            print(f"!!! WEBSITE SETS PHOTO: failed for {season} ({src_url}): {exc}",
+                  flush=True)
+            failed.append(season)
+
+    return updated, failed
+
+
+def load_photo_from_gcs(
+    bucket_name: str,
+    season: str,
+    *,
+    storage_client=None,
+) -> tuple[bytes | None, str | None]:
+    """Load a cached season-set photo from GCS, or ``(None, None)`` if absent."""
+    if not is_valid_season(season):
+        return None, None
+    if storage_client is None:
+        from google.cloud import storage
+        storage_client = storage.Client()
+    blob = storage_client.bucket(bucket_name).blob(photo_blob_name(season))
+    if not blob.exists():
+        return None, None
+    blob.reload()
+    return blob.download_as_bytes(), (blob.content_type or "image/jpeg")
 
 
 def is_manual_row(row: list) -> bool:

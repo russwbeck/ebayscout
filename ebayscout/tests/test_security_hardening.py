@@ -72,9 +72,14 @@ def test_no_route_trusts_the_socket_address():
 
 
 def test_every_non_public_route_checks_auth_first():
-    """Only Slack (signed by Bolt), the health probe and eBay's deletion
-    callback may be open."""
-    public = {"/slack/events", "/health", "/ebay/account-deletion"}
+    """Only Slack (signed by Bolt), the health probe, eBay's deletion callback,
+    and the strict four-digit-year season-set photo cache may be open."""
+    public = {
+        "/slack/events",
+        "/health",
+        "/ebay/account-deletion",
+        "/website-sets/photo/<season>.jpg",
+    }
     guards = ("_internal_request_ok(request)", "_operator_request_ok(request)",
               "_run_scan_authorized(request)")
     for path, fn in _routes():
@@ -87,6 +92,15 @@ def test_every_non_public_route_checks_auth_first():
                       "_scan_lock"):
             if later in body:
                 assert min(hit) < body.index(later), f"{path} acts before auth"
+
+
+def test_website_sets_photo_validates_season_before_gcs():
+    """Public photo route must reject anything other than a 4-digit year."""
+    body = _src("website_sets_photo")
+    assert body.index("website_sets.is_valid_season(season)") < body.index(
+        "website_sets.load_photo_from_gcs"
+    )
+    assert "_ensure_clip_loaded" not in body
 
 
 def test_secret_matches_is_exact_and_never_matches_an_unset_secret():

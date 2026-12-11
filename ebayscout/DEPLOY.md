@@ -314,8 +314,8 @@ leaves the tab unchanged on any eBay error or zero-match response.
 ### Setup
 1. Create a dedicated Google Sheet owned by your Google account (so your
    Sheets/Drive connectors see it automatically) with a tab named
-   `Website Sets` and the 7 headers:
-   `Season | Status | Lowest price | Listings | Example title | eBay URL | Last checked`
+   `Website Sets` and the 8 headers (auto-updated on the first live sync):
+   `Season | Status | Lowest price | Listings | Example title | eBay URL | Last checked | Photo URL`
 2. Share that sheet as **Editor** with the `client_email` inside your
    `GOOGLE_SHEETS_JSON` service account.
 3. Point Cloud Run at the new sheet ID (plain env var, not a secret):
@@ -329,6 +329,14 @@ gcloud run services update ebay-scout \
 Until `WEBSITE_SETS_SHEET_ID` is set, scheduled runs skip quietly and
 `/crawl sets dry` / `POST /sync-sets?dry_run=1` still work for previewing
 eBay matches and skipped titles.
+
+### Photos
+On every live sync, `ebayscout` downloads the high-res (`s-l1600.jpg`) primary
+photo for each season's representative listing into GCS at
+`gs://60d488c5-9c8e-4acc-aac-button-data/ebay_scout/website_sets/<season>.jpg`
+(skipping unchanged photos by eBay image ID), serves the `.jpg` directly at
+`GET ${SERVICE_URL}/website-sets/photo/<season>.jpg`, and writes that URL into
+the sheet's `Photo URL` column.
 
 ### Triggers
 It runs three ways:

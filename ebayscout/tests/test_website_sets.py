@@ -33,14 +33,18 @@ def _item(
     title="1975 Penn State Central Counties Bank Buttons Season Set Complete w/ Sugar Bowl",
     price="49.99",
     url=None,
+    image_url="https://i.ebayimg.com/images/g/abc123/s-l225.jpg",
 ):
-    return {
+    item = {
         "itemId": f"v1|{number}|0",
         "title": title,
         "price": {"value": price, "currency": "USD"} if price is not None else {},
         "itemWebUrl": url if url is not None else f"https://www.ebay.com/itm/{number}",
         "seller": {"username": "wearepinstate"},
     }
+    if image_url:
+        item["image"] = {"imageUrl": image_url}
+    return item
 
 
 # --- title parsing ------------------------------------------------------------------
@@ -100,6 +104,7 @@ def test_build_rows_groups_by_season_complete_wins_and_lowest_price():
     assert r75[ws.COL_EXAMPLE_TITLE] == "1975 Penn State Central Counties Bank Buttons Season Set Complete"
     assert r75[ws.COL_EBAY_URL] == "https://www.ebay.com/itm/102"
     assert r75[ws.COL_LAST_CHECKED] == "2026-12-11T15:30:00-05:00"
+    assert r75[ws.COL_PHOTO_URL] == "https://i.ebayimg.com/images/g/abc123/s-l1600.jpg"
 
     r90 = rows[2]
     assert r90[ws.COL_STATUS] == "partial"
@@ -275,14 +280,14 @@ def test_read_tab_returns_empty_when_missing_and_relays_when_present():
     gc_missing, _, _ = _fake_gc(existing_values=None)
     assert ws.read_tab(gc_missing, "INV123") == []
 
-    # Reversed columns verify header-based mapping
+    # Reversed columns verify header-based mapping (also supports 7-col legacy sheet)
     existing = [
         ["Status", "Season", "Lowest price", "Listings", "Example title", "eBay URL", "Last checked"],
         ["available", 1975, 49.5, 2, "1975 Set", "https://www.ebay.com/itm/1", "ts"],
     ]
     gc_present, _, _ = _fake_gc(existing_values=existing)
     rows = ws.read_tab(gc_present, "INV123")
-    assert rows == [[1975, "available", 49.5, 2, "1975 Set", "https://www.ebay.com/itm/1", "ts"]]
+    assert rows == [[1975, "available", 49.5, 2, "1975 Set", "https://www.ebay.com/itm/1", "ts", ""]]
 
 
 def test_write_tab_retries_on_429():
@@ -383,7 +388,111 @@ def test_sync_helper_uses_dedicated_sheet_id_and_dedicated_ebay_helper():
     assert "find_seller_listings(" not in body
     assert "WEBSITE_SETS_SHEET_ID" in body
     assert "SPREADSHEET_ID" not in body
+    assert "website_sets.sync_photos_to_gcs(" in body
     assert "website_sets.merge_with_manual(" in body
     assert "website_sets.write_tab(" in body
     assert "NoSeasonSetsError" in body
     assert config.WEBSITE_SETS_SELLER == "wearepinstate"
+
+
+# --- photos & GCS cache -------------------------------------------------------------
+
+def test_photo_url_helpers_and_season_validation():
+    assert ws.high_res_photo_url("https://i.ebayimg.com/images/g/XYZ/s-l225.jpg") == (
+        "https://i.ebayimg.com/images/g/XYZ/s-l1600.jpg"
+    )
+    assert ws.photo_id_from_url("https://i.ebayimg.com/images/g/XYZ-1/s-l1600.jpg") == "XYZ-1"
+    assert ws.is_allowed_photo_url("https://i.ebayimg.com/images/g/XYZ/s-l1600.jpg") is True
+    assert ws.is_allowed_photo_url("http://i.ebayimg.com/images/g/XYZ/s-l1600.jpg") is False
+    assert ws.is_allowed_photo_url("https://evil.example.com/a.jpg") is False
+    assert ws.is_valid_season("1975") is True
+    assert ws.is_valid_season("2026") is True
+    for bad in ("", "75", "../etc", "1975/../../x", "abcd", "1800"):
+        assert ws.is_valid_season(bad) is False, repr(bad)
+    assert ws.photo_blob_name("1975") == "ebay_scout/website_sets/1975.jpg"
+    assert ws.hosted_photo_url("https://svc.run.app/", "1975") == (
+        "https://svc.run.app/website-sets/photo/1975.jpg"
+    )
+
+
+def test_sync_photos_to_gcs_uploads_new_skips_unchanged_and_handles_failure():
+    class _Blob:
+        def __init__(self, exists=False, metadata=None):
+            self._exists = exists
+            self.metadata = metadata
+            self.uploaded = None
+            self.content_type = None
+
+        def exists(self):
+            return self._exists
+
+        def reload(self):
+            pass
+
+        def upload_from_string(self, data, content_type=None):
+            self.uploaded = data
+            self.content_type = content_type
+            self._exists = True
+
+    blobs = {
+        "ebay_scout/website_sets/1975.jpg": _Blob(exists=False),
+        "ebay_scout/website_sets/1976.jpg": _Blob(
+            exists=True, metadata={"photo_id": "SAME76", "source_url": "u"}
+        ),
+        "ebay_scout/website_sets/1977.jpg": _Blob(exists=False),
+    }
+    bucket = MagicMock()
+    bucket.blob.side_effect = lambda name: blobs[name]
+    client = MagicMock()
+    client.bucket.return_value = bucket
+
+    downloads = []
+
+    def fake_download(url, fallback=""):
+        downloads.append((url, fallback))
+        if "FAIL77" in url:
+            raise RuntimeError("404")
+        return b"\xff\xd8\xffJPEG", "image/jpeg"
+
+    rows = [
+        ["1975", "available", 50.0, 1, "1975 Set", "https://www.ebay.com/itm/1", "t",
+         "https://i.ebayimg.com/images/g/NEW75/s-l1600.jpg"],
+        ["1976", "available", 45.0, 1, "1976 Set", "https://www.ebay.com/itm/2", "t",
+         "https://i.ebayimg.com/images/g/SAME76/s-l1600.jpg"],
+        ["1977", "partial", 20.0, 1, "1977 Partial", "https://www.ebay.com/itm/3", "t",
+         "https://i.ebayimg.com/images/g/FAIL77/s-l1600.jpg"],
+    ]
+
+    updated, failed = ws.sync_photos_to_gcs(
+        "test-bucket", rows, "https://svc.run.app",
+        storage_client=client,
+        raw_photo_by_season={"1975": "https://i.ebayimg.com/images/g/NEW75/s-l225.jpg"},
+        download_fn=fake_download,
+    )
+
+    assert updated == ["1975"]
+    assert failed == ["1977"]
+    # 1975 uploaded & rewritten to hosted URL
+    assert blobs["ebay_scout/website_sets/1975.jpg"].uploaded == b"\xff\xd8\xffJPEG"
+    assert blobs["ebay_scout/website_sets/1975.jpg"].metadata["photo_id"] == "NEW75"
+    assert rows[0][ws.COL_PHOTO_URL] == "https://svc.run.app/website-sets/photo/1975.jpg"
+    # 1976 skipped download (already cached with SAME76) and still points at hosted URL
+    assert rows[1][ws.COL_PHOTO_URL] == "https://svc.run.app/website-sets/photo/1976.jpg"
+    assert all("SAME76" not in u for u, _ in downloads)
+    # 1977 failed gracefully and kept its fallback eBay URL
+    assert rows[2][ws.COL_PHOTO_URL] == "https://i.ebayimg.com/images/g/FAIL77/s-l1600.jpg"
+
+
+def test_load_photo_from_gcs_rejects_bad_season_and_returns_bytes():
+    assert ws.load_photo_from_gcs("b", "../secret", storage_client=MagicMock()) == (None, None)
+
+    blob = MagicMock()
+    blob.exists.return_value = True
+    blob.content_type = "image/jpeg"
+    blob.download_as_bytes.return_value = b"IMG"
+    client = MagicMock()
+    client.bucket.return_value.blob.return_value = blob
+
+    data, ctype = ws.load_photo_from_gcs("b", "1975", storage_client=client)
+    assert data == b"IMG" and ctype == "image/jpeg"
+    client.bucket.return_value.blob.assert_called_once_with("ebay_scout/website_sets/1975.jpg")
