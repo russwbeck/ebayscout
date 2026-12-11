@@ -494,9 +494,9 @@ def sync_sets():
     """Sync active season-set listings from ``wearepinstate`` into the
     ``Website Sets`` tab of the dedicated ``WEBSITE_SETS_SHEET_ID`` workbook.
 
-    Designed for a 6-hour Cloud Scheduler job (and manual curl with
-    ``?dry_run=1``).  Runs synchronously inside the HTTP request without
-    loading CLIP, so it stays fast and scale-to-zero.
+    Runs automatically once a day at the end of the plain daily ``/run-scan``;
+    this standalone endpoint allows manual curl / dry-run checks (``?dry_run=1``)
+    synchronously inside the HTTP request without loading CLIP.
 
     Query params:
       ?dry_run=1       fetch, parse, diff, and return rows + skipped titles
@@ -1028,10 +1028,10 @@ def _sync_website_sets(
     Slack notification policy:
     - Errors: always post (tab is left untouched).
     - Manual runs (scheduled=False, e.g. `/crawl sets [dry]`): always post.
-    - Scheduled runs (scheduled=True, e.g. `/sync-sets` or daily `/run-scan`):
+    - Scheduled runs (scheduled=True, e.g. daily `/run-scan` or `/sync-sets`):
       post ONLY when the diff reports ``website_needs_update`` (a season sold
       out, flipped between available/partial, changed price/URL, or was newly
-      listed), so quiet 6-hour checks produce zero Slack noise.
+      listed), so quiet daily checks produce zero Slack noise.
     """
     if not _sets_sync_lock.acquire(blocking=False):
         print(">>> WEBSITE SETS: Already running — ignoring duplicate trigger.", flush=True)

@@ -354,8 +354,8 @@ YEAR_CRAWL_PSU_TERMS: list[str] = [f"PSU {btn}" for btn in BUTTON_TYPES]   # fro
 DRY_RUN = False
 
 # --- Website Sets sync (wearepinstate active season sets -> dedicated sheet) ---
-# Synced by POST /sync-sets (Cloud Scheduler every 6h), at the end of the plain
-# daily /run-scan, and on demand via Slack `/crawl sets [dry]`.
+# Runs once daily at the end of the plain 9 AM ET /run-scan, and on demand via
+# Slack `/crawl sets [dry]` or `POST /sync-sets`.
 # Target workbook ID is read from the WEBSITE_SETS_SHEET_ID plain env var at
 # call time (separate from the private Inventory sheet SPREADSHEET_ID).
 WEBSITE_SETS_SELLER = (
