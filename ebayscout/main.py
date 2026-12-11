@@ -23,7 +23,7 @@ import uuid
 from collections import Counter
 
 import requests
-from flask import Flask, request, jsonify
+from flask import Flask, Response, request, jsonify
 from google.cloud import secretmanager
 from slack_bolt import App
 from slack_bolt.adapter.flask import SlackRequestHandler
@@ -45,6 +45,7 @@ from . import seller_listings
 from . import shipping_backfill
 from . import sold_check
 from . import title_recovery
+from . import website_sets
 from . import confusable_slogans as cfs
 from . import edition_twins as edt
 from .utils import (
@@ -121,6 +122,10 @@ match_logger: mlog.SheetLogger | None = None
 # Held for the duration of a daily scan / crawl so an overlapping trigger can't
 # start a second concurrent run.
 _scan_lock = threading.Lock()
+
+# Held for the duration of a Website Sets sync (/sync-sets, /internal/sets, or
+# the end-of-daily-scan hook) so two triggers can't race on the Website Sets tab.
+_sets_sync_lock = threading.Lock()
 
 # Guards the seen read-modify-write (_mark_item_seen_now, _flush_seen_marks):
 # the handoff marks each lot seen as buttonmatcher accepts it.
@@ -467,6 +472,11 @@ def run_scan():
             _pull_purchases(purchases.MAX_DAYS, scheduled=True)
         if plain_run and not dry and config.SOLD_CHECK_ENABLED:
             _check_sold_items(scheduled=True)
+        # Keep the dedicated Website Sets sheet in step with active
+        # wearepinstate season sets (and alert Slack if the website needs an update).
+        if plain_run and not dry:
+            _sync_website_sets(seller=config.WEBSITE_SETS_SELLER,
+                               dry_run=False, scheduled=True)
     finally:
         _scan_lock.release()
 
@@ -480,6 +490,67 @@ def run_scan():
         "limit":       limit,
         "remaining":   remaining,   # chunk mode: unseen listings left (0 = done)
     }), 200
+
+
+@flask_app.route("/sync-sets", methods=["POST"])
+def sync_sets():
+    """Sync active season-set listings from ``wearepinstate`` into the
+    ``Website Sets`` tab of the dedicated ``WEBSITE_SETS_SHEET_ID`` workbook.
+
+    Runs automatically once a day at the end of the plain daily ``/run-scan``;
+    this standalone endpoint allows manual curl / dry-run checks (``?dry_run=1``)
+    synchronously inside the HTTP request without loading CLIP.
+
+    Query params:
+      ?dry_run=1       fetch, parse, diff, and return rows + skipped titles
+                       without writing to the sheet.
+      ?seller=<name>   override seller (defaults to config.WEBSITE_SETS_SELLER).
+
+    Auth: Cloud Scheduler OIDC token or X-Pipeline-Secret (_run_scan_authorized).
+    """
+    if not _run_scan_authorized(request):
+        return jsonify({"status": "forbidden"}), 403
+
+    dry_run = (request.args.get("dry_run") or "").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+    seller_arg = (request.args.get("seller") or "").strip()
+    if seller_arg:
+        if not seller_listings.SELLER_RE.match(seller_arg):
+            return jsonify({"status": "bad seller"}), 400
+        seller = seller_arg
+    else:
+        seller = config.WEBSITE_SETS_SELLER
+
+    result = _sync_website_sets(seller=seller, dry_run=dry_run, scheduled=True)
+    status = result.get("status")
+    if status == "already running":
+        return jsonify(result), 409
+    if status == "failed":
+        return jsonify(result), 500
+    return jsonify(result), 200
+
+
+@flask_app.route("/website-sets/photo/<season>.jpg", methods=["GET"])
+def website_sets_photo(season):
+    """Serve the cached high-res primary listing photo for one season set
+    from GCS (``ebay_scout/website_sets/<season>.jpg``).
+
+    Public read-only endpoint for WordPress / Claude / browser previews:
+    accepts ONLY a strict four-digit season year (1900-2099), reads ONLY from
+    ``website_sets.PHOTO_GCS_PREFIX``, and never loads CLIP.
+    """
+    if not website_sets.is_valid_season(season):
+        return jsonify({"error": "invalid season"}), 400
+    data, content_type = website_sets.load_photo_from_gcs(config.BUCKET_NAME, season)
+    if data is None:
+        return jsonify({"error": "not found"}), 404
+    return Response(
+        data,
+        status=200,
+        mimetype=content_type or "image/jpeg",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 @flask_app.route("/health", methods=["GET"])
@@ -539,6 +610,10 @@ def handle_crawl_command(ack, body):
     if title_recovery.parse_command(raw):
         _start_title_recovery(ack)
         return
+    is_sets, sets_dry, sets_err = website_sets.parse_command(raw)
+    if is_sets:
+        _start_website_sets_sync(ack, dry_run=sets_dry, error=sets_err)
+        return
     if re.match(r"(?i)^\s*catch-?up\b", raw):
         # Retired 2026-10-25 with the Gemini pipeline: it fed still-listed lots
         # to the Gem so their price rows got written.
@@ -554,7 +629,8 @@ def handle_crawl_command(ack, body):
             f"pull one seller's Penn State prices into the Logger sheet, "
             f"`/crawl purchases` to pull your own last 90 days of eBay "
             f"purchases into it, or `/crawl titles` to look up the titles of "
-            f"lots already handed over.")
+            f"lots already handed over, or `/crawl sets [dry]` to sync "
+            f"active season sets to the `{website_sets.TAB}` sheet.")
         return
     if n < 1 or n > cap:
         ack(f"`/crawl {raw}` is out of range — pick N between 1 and {cap}. "
@@ -714,6 +790,37 @@ def _start_sold_check(ack) -> None:
             try:
                 notifier.send_warning(_slack_token, _channel_id,
                                       f"/crawl sold failed to start: {exc}")
+            except Exception:
+                pass
+
+    threading.Thread(target=_kick, daemon=True).start()
+
+
+def _start_website_sets_sync(ack, dry_run: bool = False, error: str | None = None) -> None:
+    """`/crawl sets [dry]`: ack now, run Website Sets sync inside /internal/sets."""
+    if error:
+        ack(error)
+        return
+    seller = config.WEBSITE_SETS_SELLER
+    if dry_run:
+        ack(f"🧪 Running Website Sets *dry run* for *{seller}* — nothing will be "
+            f"written to `{website_sets.TAB}`.")
+    else:
+        ack(f"🌐 Syncing *{seller}*'s active season sets into the "
+            f"`{website_sets.TAB}` sheet…")
+
+    def _kick():
+        base    = _SERVICE_URL if _SERVICE_URL else "http://localhost:8080"
+        headers = {"X-Internal-Secret": _INTERNAL_SECRET}
+        try:
+            requests.post(f"{base}/internal/sets",
+                          params={"dry_run": "1" if dry_run else "0"},
+                          headers=headers, timeout=600)
+        except Exception as exc:
+            print(f"!!! WEBSITE SETS: internal kick failed: {exc}", flush=True)
+            try:
+                notifier.send_warning(_slack_token, _channel_id,
+                                      f"/crawl sets failed to start: {exc}")
             except Exception:
                 pass
 
@@ -1048,6 +1155,181 @@ def _pull_purchases(days, scheduled=False) -> dict:
     if error:
         return {"status": "failed", "error": error}
     return {"status": "ok", "line_items": pulled, "added": added, "total": total}
+
+
+@flask_app.route("/internal/sets", methods=["POST"])
+def internal_sets():
+    """Sync active season sets into the dedicated `Website Sets` sheet
+    (website_sets.py), synchronously in this request.
+    Auth: per-startup X-Internal-Secret header."""
+    if not _internal_request_ok(request):
+        return jsonify({"status": "forbidden"}), 403
+    dry_run = (request.args.get("dry_run") or "").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+    result = _sync_website_sets(seller=config.WEBSITE_SETS_SELLER,
+                                dry_run=dry_run, scheduled=False)
+    status = result.get("status")
+    if status == "already running":
+        return jsonify(result), 409
+    return jsonify(result), (500 if status == "failed" else 200)
+
+
+def _sync_website_sets(
+    seller: str,
+    dry_run: bool = False,
+    scheduled: bool = False,
+) -> dict:
+    """Fetch ``seller``'s active eBay listings, classify season sets, preserve
+    any manual off-eBay rows, diff against the dedicated ``WEBSITE_SETS_SHEET_ID``
+    workbook's ``Website Sets`` tab, write (unless dry_run), and notify Slack
+    when appropriate.
+
+    Never raises: a failed sync must not fail the daily /run-scan hook.
+
+    If ``WEBSITE_SETS_SHEET_ID`` is not set yet:
+    - Scheduled live runs skip quietly (log line, no Slack nag).
+    - Dry runs still fetch and preview eBay rows + skipped titles.
+    - Manual live runs report a clear configuration error.
+
+    Slack notification policy:
+    - Errors: always post (tab is left untouched).
+    - Manual runs (scheduled=False, e.g. `/crawl sets [dry]`): always post.
+    - Scheduled runs (scheduled=True, e.g. daily `/run-scan` or `/sync-sets`):
+      post ONLY when the diff reports ``website_needs_update`` (a season sold
+      out, flipped between available/partial, changed price/URL, or was newly
+      listed), so quiet daily checks produce zero Slack noise.
+    """
+    if not _sets_sync_lock.acquire(blocking=False):
+        print(">>> WEBSITE SETS: Already running — ignoring duplicate trigger.", flush=True)
+        if not scheduled:
+            try:
+                notifier.send_text(_slack_token, _channel_id,
+                                   "⏳ Website Sets sync is already running — try again in a moment.")
+            except Exception as exc:
+                print(f"!!! WEBSITE SETS: Slack notice failed: {exc}", flush=True)
+        return {"status": "already running", "seller": seller}
+
+    from . import ebay_client
+    spreadsheet_id = os.environ.get("WEBSITE_SETS_SHEET_ID", "").strip()
+    if not spreadsheet_id and scheduled and not dry_run:
+        _sets_sync_lock.release()
+        print(">>> WEBSITE SETS: WEBSITE_SETS_SHEET_ID not set — sync skipped.",
+              flush=True)
+        return {"status": "skipped", "seller": seller, "reason": "no WEBSITE_SETS_SHEET_ID"}
+
+    rows: list[list] = []
+    skipped: list[str] = []
+    diff: dict | None = None
+    listings_fetched = 0
+    photos_updated: list[str] = []
+    photos_failed: list[str] = []
+    error: str | None = None
+
+    try:
+        if not spreadsheet_id and not dry_run:
+            raise RuntimeError(
+                "WEBSITE_SETS_SHEET_ID env var is not set on Cloud Run "
+                "(DEPLOY.md, \"Website Sets Sync\")."
+            )
+
+        items = ebay_client.find_seller_all_listings(
+            _get_secret("EBAY_APP_ID"), _get_secret("EBAY_CERT_ID"), seller,
+        )
+        listings_fetched = len(items)
+        checked_at = website_sets.now_eastern_iso()
+        ebay_rows, skipped = website_sets.build_rows(items, checked_at)
+
+        print(f">>> WEBSITE SETS ({'DRY RUN' if dry_run else 'LIVE'}): "
+              f"seller={seller} fetched={listings_fetched} seasons={len(ebay_rows)} "
+              f"skipped={len(skipped)}", flush=True)
+        if dry_run:
+            for r in ebay_rows:
+                print(f"    SET: {r[0]} | {r[1]} | {r[2]} | n={r[3]} | {r[4]}", flush=True)
+            for t in skipped:
+                print(f"    SKIPPED: {t}", flush=True)
+
+        if not ebay_rows and not dry_run:
+            raise website_sets.NoSeasonSetsError(
+                f"eBay returned {listings_fetched} active listing(s) for {seller}, "
+                f"but 0 matched season-set title rules; `{website_sets.TAB}` left unchanged."
+            )
+
+        if not dry_run:
+            photos_updated, photos_failed = website_sets.sync_photos_to_gcs(
+                config.BUCKET_NAME,
+                ebay_rows,
+                config.SERVICE_BASE_URL,
+                raw_photo_by_season=website_sets.raw_photo_by_season(items),
+            )
+            print(f">>> WEBSITE SETS PHOTOS: updated={len(photos_updated)} "
+                  f"failed={len(photos_failed)}", flush=True)
+
+        if spreadsheet_id:
+            gclient = sheets_client.get_gspread_client(_get_secret("GOOGLE_SHEETS_JSON"))
+            existing_rows = website_sets.read_tab(gclient, spreadsheet_id)
+        else:
+            gclient = None
+            existing_rows = []
+
+        rows = website_sets.merge_with_manual(existing_rows, ebay_rows)
+        diff = website_sets.diff_rows(existing_rows, rows)
+
+        if not dry_run:
+            website_sets.write_tab(gclient, spreadsheet_id, rows)
+    except Exception as exc:
+        traceback.print_exc()
+        error = f"{type(exc).__name__}: {exc}"
+    finally:
+        _sets_sync_lock.release()
+
+    should_post = bool(
+        error
+        or not scheduled
+        or (not dry_run and diff and diff.get("website_needs_update"))
+    )
+    if should_post:
+        try:
+            notifier.send_text(
+                _slack_token,
+                _channel_id,
+                website_sets.summary_text(
+                    seller, rows, skipped, diff, dry_run=dry_run, error=error,
+                ),
+            )
+        except Exception as exc:
+            print(f"!!! WEBSITE SETS: Slack summary failed: {exc}", flush=True)
+
+    if error:
+        return {
+            "status": "failed",
+            "seller": seller,
+            "dry_run": dry_run,
+            "error": error,
+        }
+
+    result = {
+        "status": "ok",
+        "seller": seller,
+        "dry_run": dry_run,
+        "tab": website_sets.TAB,
+        "listings_fetched": listings_fetched,
+        "seasons": len(rows),
+        "skipped_count": len(skipped),
+        "photos_updated": photos_updated,
+        "photos_failed": photos_failed,
+        "website_needs_update": bool(diff and diff.get("website_needs_update")),
+        "changes": diff,
+    }
+    if dry_run:
+        result["rows"] = rows
+        result["skipped"] = skipped
+        if not rows:
+            result["warning"] = (
+                "0 season sets matched; a live sync would stop with an error "
+                "and leave the tab unchanged."
+            )
+    return result
 
 
 @flask_app.route("/internal/crawl", methods=["POST"])
