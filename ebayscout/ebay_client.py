@@ -410,6 +410,59 @@ def find_seller_listings(
     return list(items.values())
 
 
+def find_seller_all_listings(
+    client_id: str,
+    client_secret: str,
+    seller: str,
+    queries=None,
+    max_pages: int | None = None,
+    page_size: int | None = None,
+) -> list[dict]:
+    """
+    Active Browse item summaries for one seller (used by website_sets.py).
+
+    Unlike ``find_seller_listings``, applies NO keyword or category exclusions:
+    the operator's own storefront listings are classified downstream by
+    ``website_sets.parse_title``, and non-matching titles are kept for the
+    dry-run skipped report.
+
+    Raises on any auth or HTTP failure so a partial pull can never overwrite
+    the ``Website Sets`` tab.
+    """
+    from . import website_sets as ws
+
+    queries = queries or ws.QUERIES
+    max_pages = max_pages or ws.MAX_PAGES
+    page_size = page_size or ws.PAGE_SIZE
+    token = _get_app_token(client_id, client_secret)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-EBAY-C-MARKETPLACE-ID": _MARKETPLACE,
+    }
+
+    items: dict[str, dict] = {}
+    for query in queries:
+        for page in range(max_pages):
+            offset = page * page_size
+            params = ws.search_params(seller, query, offset, page_size=page_size)
+            batch = _get_with_retry(config.EBAY_BROWSE_SEARCH_URL, params, headers).json()
+            summaries = batch.get("itemSummaries") or []
+            for item in summaries:
+                iid = item.get("itemId")
+                if not iid or iid in items:
+                    continue
+                items[iid] = item
+            total = batch.get("total")
+            if len(summaries) < page_size:
+                break
+            if isinstance(total, int) and offset + len(summaries) >= total:
+                break
+
+    print(f">>> EBAY WEBSITE SETS: {seller} → {len(items)} active listings over "
+          f"{len(queries)} queries.", flush=True)
+    return list(items.values())
+
+
 def get_purchases(user_token: str, days: int, now=None) -> list[dict]:
     """
     The operator's own purchases from the last ``days`` days, one dict per line

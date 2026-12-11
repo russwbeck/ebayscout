@@ -301,6 +301,74 @@ gcloud scheduler jobs create http ebay-scout-daily \
 
 ---
 
+## Website Sets Sync (every 6 hours + daily scan + `/crawl sets`)
+
+`POST /sync-sets` keeps a **dedicated Google Sheet's** `Website Sets` tab
+(`WEBSITE_SETS_SHEET_ID`) in step with active `wearepinstate` season-set
+listings (`ebayscout/website_sets.py`). Keeping it in its own workbook ensures
+nothing near your private Inventory buy prices or notes (`SPREADSHEET_ID`) is
+ever shared or exposed. It does not load CLIP, preserves manual off-eBay rows
+(any row with a blank `eBay URL`, or `Last checked` set to `manual`), and
+leaves the tab unchanged on any eBay error or zero-match response.
+
+### Setup
+1. Create a dedicated Google Sheet owned by your Google account (so your
+   Sheets/Drive connectors see it automatically) with a tab named
+   `Website Sets` and the 7 headers:
+   `Season | Status | Lowest price | Listings | Example title | eBay URL | Last checked`
+2. Share that sheet as **Editor** with the `client_email` inside your
+   `GOOGLE_SHEETS_JSON` service account.
+3. Point Cloud Run at the new sheet ID (plain env var, not a secret):
+
+```bash
+gcloud run services update ebay-scout \
+  --region=us-east1 \
+  --update-env-vars=WEBSITE_SETS_SHEET_ID=YOUR_DEDICATED_SHEET_ID
+```
+
+Until `WEBSITE_SETS_SHEET_ID` is set, scheduled runs skip quietly and
+`/crawl sets dry` / `POST /sync-sets?dry_run=1` still work for previewing
+eBay matches and skipped titles.
+
+### Triggers
+It runs three ways:
+1. **End of every plain daily `/run-scan`** (no extra setup required once
+   `WEBSITE_SETS_SHEET_ID` is set).
+2. **Slack on demand:** `/crawl sets dry` (preview rows + skipped titles,
+   writes nothing) and `/crawl sets` (live sync).
+3. **Every 6 hours via Cloud Scheduler** (optional — uses the same scheduler
+   service account and OIDC auth as `ebay-scout-daily`, quiet in Slack unless
+   a season's website status/price/URL changes or an error occurs):
+
+```bash
+SERVICE_URL=$(gcloud run services describe ebay-scout \
+  --region=us-east1 --format='value(status.url)')
+SCHED_SA="ebay-scout-scheduler@project-60d488c5-9c8e-4acc-aac.iam.gserviceaccount.com"
+
+# 1. Dry-run smoke test first (writes nothing; returns rows + skipped titles):
+curl -X POST "${SERVICE_URL}/sync-sets?dry_run=1" \
+  -H "X-Pipeline-Secret: $(gcloud secrets versions access latest --secret=PIPELINE_SHARED_SECRET)"
+
+# 2. Schedule every 6 hours (ET):
+gcloud scheduler jobs create http ebay-scout-sets-sync \
+  --location=us-east1 \
+  --schedule="0 */6 * * *" \
+  --time-zone="America/New_York" \
+  --uri="${SERVICE_URL}/sync-sets" \
+  --http-method=POST \
+  --attempt-deadline=300s \
+  --oidc-service-account-email="${SCHED_SA}" \
+  --oidc-token-audience="${SERVICE_URL}"
+```
+
+> **Manual overrides:** Add off-eBay sets (e.g. 1972/1973 partials) directly on
+> the `Website Sets` tab with a blank `eBay URL` (kept until that season appears
+> on eBay) or put `manual` in `Last checked` (always preserved). Override the
+> seller without a code change via `WEBSITE_SETS_SELLER` env var (default
+> `wearepinstate`).
+
+---
+
 ## Cloud Build Trigger (auto-deploy on push)
 1. GCP Console → **Cloud Build → Triggers → Create Trigger**
 2. Settings:

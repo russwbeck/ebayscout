@@ -352,3 +352,12 @@ YEAR_CRAWL_PSU_TERMS: list[str] = [f"PSU {btn}" for btn in BUTTON_TYPES]   # fro
 # survives the 30-min request cap. Can be overridden per-request with
 # /run-scan?dry_run=1.
 DRY_RUN = False
+
+# --- Website Sets sync (wearepinstate active season sets -> dedicated sheet) ---
+# Synced by POST /sync-sets (Cloud Scheduler every 6h), at the end of the plain
+# daily /run-scan, and on demand via Slack `/crawl sets [dry]`.
+# Target workbook ID is read from the WEBSITE_SETS_SHEET_ID plain env var at
+# call time (separate from the private Inventory sheet SPREADSHEET_ID).
+WEBSITE_SETS_SELLER = (
+    os.environ.get("WEBSITE_SETS_SELLER", "wearepinstate").strip() or "wearepinstate"
+)
