@@ -172,8 +172,12 @@ were blocked from the session container.
 **Prices:**
 - **Sets and bowl buttons:** match kling24toys **exactly** where he lists the
   same item. Don't undercut: "I don't want to start a race to the bottom."
-  - Pull his prices with `/crawl seller kling24toys`, which writes the
-    `seller_kling24toys` tab in the Logger workbook.
+  - Pull his prices with `/crawl seller kling24toys`, which appends his
+    listings to the Logger's `price_log` tab (source `seller`, run_id
+    `seller-kling24toys-<time>`; it wrote its own `seller_kling24toys` tab
+    until 2026-10-14).
+  - Check gertb2002 too (`/crawl seller gertb2002`): since mid-October that
+    seller lists the same single bowl buttons, at $5–$12 + $6.50 shipping.
   - Anything he doesn't list is priced from the operator's own nearby years.
 - **Joe Paterno:** the set of 12, unframed, is **$45** (quantity 1); singles
   are **$8** each.
@@ -219,7 +223,8 @@ were blocked from the session container.
 
 1. Get stock from the Inventory sheet and live listings from eBay's "all active
    listings" report. Available = stock − what's already listed.
-2. Run `/crawl seller kling24toys` for current prices.
+2. Run `/crawl seller kling24toys` (and `/crawl seller gertb2002`) for current
+   prices; they land in `price_log`.
 3. **Photos first** (§9):
    - Crop the single buttons and name every photo by its SKU.
    - Put them, with `LOGO.jpg`, in the shared Drive folder.
