@@ -359,6 +359,18 @@ YEAR_CRAWL_PSU_TERMS: list[str] = [f"PSU {btn}" for btn in BUTTON_TYPES]   # fro
 # /run-scan?dry_run=1.
 DRY_RUN = False
 
+# Inventory check on the operator's own sales (inventory_check.py, 2026-12-14):
+# after the daily sold check, each sale by this seller is matched to Op=remove
+# rows on the Inventory workbook's Bot Writes tab, and the removals still to
+# write are flagged in Slack.  Read-only on the inventory sheet.
+# EBAYSCOUT_INVENTORY_CHECK=0 turns it off.
+INVENTORY_CHECK_ENABLED = os.environ.get("EBAYSCOUT_INVENTORY_CHECK", "1").strip().lower() not in (
+    "0", "false", "no", "off")
+INVENTORY_CHECK_SELLER = (
+    os.environ.get("EBAYSCOUT_INVENTORY_CHECK_SELLER", "wearepinstate").strip().lower()
+    or "wearepinstate"
+)
+
 # --- Website Sets sync (wearepinstate active season sets -> dedicated sheet) ---
 # Runs once daily at the end of the plain 9 AM ET /run-scan, and on demand via
 # Slack `/crawl sets [dry]` or `POST /sync-sets`.

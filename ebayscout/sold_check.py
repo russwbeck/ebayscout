@@ -476,6 +476,8 @@ def evaluate_item(
             "buttons": sum((candidate.get("counts") or {}).values()),
             "quantity_sold": cur_sold,
             "delta_sold": cur_sold - prev_sold,
+            "counts": dict(candidate.get("counts") or {}),
+            "sale_date": resolve_sale_date(status.get("end_time") or "", today),
         }
         return "sold", rows, new_state, info
 

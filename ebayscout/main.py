@@ -44,6 +44,7 @@ from . import seen_items
 from . import seller_listings
 from . import shipping_backfill
 from . import sold_check
+from . import inventory_check
 from . import title_recovery
 from . import website_sets
 from . import confusable_slogans as cfs
@@ -1080,6 +1081,11 @@ def _check_sold_items(scheduled=False) -> dict:
                 print(f"!!! SOLD CHECK: failed to save {sc.WATCH_BLOB}: {exc}",
                       flush=True)
 
+    own = [s for s in sales
+           if (s.get("seller") or "").strip().lower() == config.INVENTORY_CHECK_SELLER]
+    if own and config.INVENTORY_CHECK_ENABLED:
+        _check_sale_inventory(own)
+
     print(f">>> SOLD CHECK: checked={checked} sold={len(sales)} "
           f"ended_unsold={ended_unsold} active={active} "
           f"unavailable={unavailable} error={error}", flush=True)
@@ -1100,6 +1106,42 @@ def _check_sold_items(scheduled=False) -> dict:
         "active": active,
         "unavailable": unavailable,
     }
+
+
+def _check_sale_inventory(own_sales: list[dict]) -> None:
+    """For the operator's own sales just detected, look for the matching
+    Op=remove rows on the Inventory workbook's Bot Writes tab and post the
+    removals still to write (inventory_check.py).  Reads the inventory sheet,
+    never writes it.  Never raises: it must not fail the 9 AM scan."""
+    from google.cloud import storage
+
+    ic = inventory_check
+    try:
+        gclient = sheets_client.get_gspread_client(_get_secret("GOOGLE_SHEETS_JSON"))
+        book = gclient.open_by_key(_get_secret("SPREADSHEET_ID"))
+        sheet_rows = book.sheet1.get_all_values()
+        bw_rows = book.worksheet(ic.BOT_WRITES_TAB).get_all_values()
+
+        blob = storage.Client().bucket(config.BUCKET_NAME).blob(ic.LEDGER_BLOB)
+        ledger = json.loads(blob.download_as_text()) if blob.exists() else {}
+        consumed = set(ledger.get("consumed") or [])
+
+        results, newly = ic.check_sales(own_sales, sheet_rows, bw_rows, consumed)
+        if newly:
+            ledger["consumed"] = sorted(consumed | newly)
+            blob.upload_from_string(json.dumps(ledger, indent=1),
+                                    content_type="application/json")
+        text = ic.flag_text(results)
+        print(f">>> INVENTORY CHECK: {len(own_sales)} own sale(s), "
+              f"{len(newly)} removal(s) matched.", flush=True)
+    except Exception as exc:
+        traceback.print_exc()
+        text = f"⚠️ Inventory check on your sales failed: {type(exc).__name__}: {exc}"
+    if text:
+        try:
+            notifier.send_text(_slack_token, _channel_id, text)
+        except Exception as exc:
+            print(f"!!! INVENTORY CHECK: Slack post failed: {exc}", flush=True)
 
 
 @flask_app.route("/internal/purchases", methods=["POST"])
