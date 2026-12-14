@@ -116,7 +116,7 @@ byte-identical in buttonmatcher (`CLAUDE.md`).
 | `seller_listings.py` | `/crawl seller`: one seller's Penn State listings into the Logger |
 | `shipping_backfill.py` | `/crawl shipping`: fills shipping on existing `price_log` rows |
 | `sold_check.py` | Daily (end of `/run-scan`) + `/crawl sold`: checks unsettled `price_log` item IDs via Trading API `GetItem` and logs `kind=sold` rows (`source=sold_check`) |
-| `inventory_check.py` | After the daily sold check: matches the operator's own sales to `Op=remove` rows on the Inventory workbook's Bot Writes tab and flags in Slack each removal still to write (Sheet1 row, count now → count after). Reads the inventory sheet, never writes it |
+| `inventory_check.py` | After the daily sold check: matches the operator's own sales to `Op=remove` rows on the Inventory workbook's Bot Writes tab, and to counts lowered by hand on its History Log tab, and flags in Slack each removal still to write (Sheet1 row, count now → count after). Reads the inventory sheet, never writes it |
 | `title_recovery.py` | `/crawl titles` (2026-11-11): looks up on eBay the titles of lots already handed over, from buttonmatcher's saved hand-off log lines, and writes `ebay_scout/titles.json` for buttonmatcher's `tools/ebay_triage.py`. Lookups only; the seller is not written |
 | `purchases.py` | `/crawl purchases`: the operator's own eBay purchases into the Logger |
 | `price_log.py` | Shared. The `price_log` tab |

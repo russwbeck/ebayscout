@@ -103,3 +103,48 @@ def test_sold_check_sale_info_carries_counts_and_date():
     action, _, _, info = sc.evaluate_item("123", cand, status, None, datetime.date(2026, 12, 13))
     assert action == "sold"
     assert info["counts"] == cand["counts"] and info["sale_date"] == "2026-12-12"
+
+
+HL_HEADER = ["Date/Time", "User", "Source", "Tab", "Cell", "Cells", "Old Value", "New Value"]
+
+
+def _hl(ts, cell, old, new, source="UI edit", tab="Sheet1"):
+    return [ts, "me@example.com", source, tab, cell, "1", old, new]
+
+
+def test_hand_removal_on_history_log_counts():
+    # Sheet row 2 is Lions De-Stripe Tigers; the count is column C.
+    hl = [HL_HEADER,
+          ["12/13/2026 22:03:14", "setup", "setup", "-", "-", "0", "", "installed"],
+          _hl("12/13/2026 22:10:55", "-", "", "", source="change:EDIT"),
+          _hl("12/13/2026 22:10:55", "C2", "11", "10")]
+    res, newly = ic.check_sales([_sale({(2025, "Lions De-stripe Tigers"): 1})],
+                                SHEET, [BW_HEADER], history_rows=hl)
+    assert res[0]["lines"][0]["status"] == ic.LOGGED
+    assert newly == {"hl:4:0"}
+
+
+def test_hand_edit_that_drops_two_covers_two_buttons_and_ignores_others():
+    hl = [HL_HEADER,
+          _hl("12/12/2026 09:00:00", "C3", "10", "8"),    # Creamed Corn -2
+          _hl("12/12/2026 09:01:00", "C2", "10", "12"),   # an add: not a removal
+          _hl("12/12/2026 09:02:00", "B2", "x", "y"),     # slogan text, not the count
+          _hl("12/12/2026 09:03:00", "C2", "5", "4", tab="Bot Writes")]
+    res, newly = ic.check_sales(
+        [_sale({(2025, "Creamed Corn"): 1}, delta=2),
+         _sale({(2025, "Lions De-stripe Tigers"): 1})],
+        SHEET, [BW_HEADER], history_rows=hl)
+    assert res[0]["lines"][0]["status"] == ic.LOGGED
+    assert res[1]["lines"][0]["status"] == ic.FLAG
+    assert newly == {"hl:2:0", "hl:2:1"}
+
+
+def test_bot_and_hand_removals_together_and_no_history_tab():
+    bw = [BW_HEADER, _bw("2026-12-13 15:00:00", "remove", "657")]
+    hl = [HL_HEADER, _hl("12/13/2026 16:00:00", "C2", "10", "9")]
+    res, _ = ic.check_sales([_sale({(2025, "Lions De-stripe Tigers"): 1}, delta=2)],
+                            SHEET, bw, history_rows=hl)
+    assert res[0]["lines"][0]["found"] == 2
+    res, _ = ic.check_sales([_sale({(2025, "Lions De-stripe Tigers"): 1})],
+                            SHEET, [BW_HEADER], history_rows=None)
+    assert res[0]["lines"][0]["status"] == ic.FLAG

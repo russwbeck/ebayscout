@@ -1121,12 +1121,19 @@ def _check_sale_inventory(own_sales: list[dict]) -> None:
         book = gclient.open_by_key(_get_secret("SPREADSHEET_ID"))
         sheet_rows = book.sheet1.get_all_values()
         bw_rows = book.worksheet(ic.BOT_WRITES_TAB).get_all_values()
+        try:
+            hl_rows = book.worksheet(ic.HISTORY_LOG_TAB).get_all_values()
+        except Exception as exc:          # tab missing: bot removals only
+            print(f"!!! INVENTORY CHECK: no {ic.HISTORY_LOG_TAB} tab ({exc}); "
+                  f"hand removals not counted.", flush=True)
+            hl_rows = []
 
         blob = storage.Client().bucket(config.BUCKET_NAME).blob(ic.LEDGER_BLOB)
         ledger = json.loads(blob.download_as_text()) if blob.exists() else {}
         consumed = set(ledger.get("consumed") or [])
 
-        results, newly = ic.check_sales(own_sales, sheet_rows, bw_rows, consumed)
+        results, newly = ic.check_sales(own_sales, sheet_rows, bw_rows, consumed,
+                                         history_rows=hl_rows)
         if newly:
             ledger["consumed"] = sorted(consumed | newly)
             blob.upload_from_string(json.dumps(ledger, indent=1),

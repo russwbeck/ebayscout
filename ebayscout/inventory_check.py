@@ -12,6 +12,11 @@ to those rows and, for every button with no matching removal, names the write
 that still has to happen: the Sheet1 row, its count now, and the count it
 should become.  It writes nothing to the inventory sheet; the operator does.
 
+Hand removals count too (2026-12-14): the workbook's **History Log** tab
+(``tools/sheet_history_log.gs`` in buttonmatcher, an Apps Script ``onEdit``
+log) records each count a person lowers in the Sheets UI, old → new, and each
+button taken off that way counts as one removal, exactly like a bot removal.
+
 Matching rules
 --------------
 * A sale's buttons are the lot's confirmed ``(year, slogan)`` counts from
@@ -24,8 +29,10 @@ Matching rules
   ``LOOKBACK_DAYS`` before the sale, and not already counted for an earlier
   sale.  The counted Bot Writes rows are kept (``LEDGER_BLOB``) so one removal
   never covers two sales.
-* Edits typed straight into the sheet leave no Bot Writes row, so they are not
-  seen here: a sale removed by hand is flagged anyway.
+* A hand edit is read by its cell (``C661``) against the sheet as it is now, so
+  a row inserted above it after the edit points it at the wrong slogan; the
+  bot only appends rows at the bottom, so this needs a hand insert.  A paste
+  over several cells logs no old/new values and is not seen.
 
 Pure: no gspread, GCS or Slack.  ``main._check_sold_items`` does the I/O.
 """
@@ -37,6 +44,8 @@ import re
 
 LEDGER_BLOB = "ebay_scout/inventory_check.json"
 BOT_WRITES_TAB = "Bot Writes"
+HISTORY_LOG_TAB = "History Log"
+COUNT_HEADER = "amount of buttons"
 LOOKBACK_DAYS = 90
 OP_REMOVE = "remove"
 
@@ -60,6 +69,26 @@ def _date(raw) -> datetime.date | None:
         return datetime.date.fromisoformat(str(raw or "").strip()[:10])
     except ValueError:
         return None
+
+
+def _log_date(raw) -> datetime.date | None:
+    """History Log's "12/13/2026 22:10:55" (or an ISO date) -> date."""
+    m = re.match(r"\s*(\d{1,2})/(\d{1,2})/(\d{4})", str(raw or ""))
+    if m:
+        try:
+            return datetime.date(int(m.group(3)), int(m.group(1)), int(m.group(2)))
+        except ValueError:
+            return None
+    return _date(raw)
+
+
+def _col_letter(i: int) -> str:
+    out = ""
+    i += 1
+    while i:
+        i, r = divmod(i - 1, 26)
+        out = chr(65 + r) + out
+    return out
 
 
 def _header_map(header) -> dict:
@@ -116,6 +145,42 @@ def removal_writes(rows) -> list[dict]:
     return out
 
 
+def hand_removals(history_rows, sheet_rows) -> list[dict]:
+    """Counts lowered by hand, from the History Log tab: one entry per button.
+
+    Only single-cell UI edits on Sheet1's count column whose new value is a
+    smaller whole number.  Shaped like ``removal_writes``; ids ``hl:<row>:<k>``.
+    """
+    if not history_rows or not sheet_rows:
+        return []
+    scols = _header_map(sheet_rows[0])
+    if COUNT_HEADER not in scols:
+        return []
+    count_col = _col_letter(scols[COUNT_HEADER])
+    cols = _header_map(history_rows[0])
+    out = []
+    for n, r in enumerate(history_rows[1:], start=2):
+        if _get(r, cols, "source") != "UI edit" or _get(r, cols, "tab") != "Sheet1":
+            continue
+        m = re.fullmatch(r"([A-Z]+)(\d+)", _get(r, cols, "cell"))
+        if not m or m.group(1) != count_col:
+            continue
+        old, new = _int(_get(r, cols, "old value"), -1), _int(_get(r, cols, "new value"), -1)
+        row_no = int(m.group(2))
+        if new < 0 or old <= new or not (2 <= row_no <= len(sheet_rows)):
+            continue
+        srow = sheet_rows[row_no - 1]
+        for k in range(old - new):
+            out.append({
+                "id": f"hl:{n}:{k}",
+                "date": _log_date(_get(r, cols, "date/time")),
+                "sid": _get(srow, scols, "sloganid"),
+                "year": _get(srow, scols, "year"),
+                "skey": _key(_get(srow, scols, "slogan")),
+            })
+    return out
+
+
 def needed_buttons(sale: dict) -> dict:
     """{(year str, slogan): copies} that one detected sale took out of stock."""
     mult = max(1, _int(sale.get("delta_sold"), 1))
@@ -123,8 +188,10 @@ def needed_buttons(sale: dict) -> dict:
             for (y, s), n in (sale.get("counts") or {}).items() if int(n) > 0}
 
 
-def check_sales(sales, sheet_rows, bot_writes_rows, consumed=()) -> tuple[list, set]:
-    """Match each own sale's buttons to Bot Writes removals.
+def check_sales(sales, sheet_rows, bot_writes_rows, consumed=(),
+                history_rows=None) -> tuple[list, set]:
+    """Match each own sale's buttons to removals: Bot Writes rows, then hand
+    edits on the History Log tab.
 
     Returns ``(results, newly_consumed)``.  One result per sale:
     ``{"sale": sale, "status": UNCONFIRMED}`` or
@@ -133,7 +200,7 @@ def check_sales(sales, sheet_rows, bot_writes_rows, consumed=()) -> tuple[list, 
     "old", "new", "ambiguous"}``.
     """
     sheet = index_sheet(sheet_rows)
-    writes = removal_writes(bot_writes_rows)
+    writes = removal_writes(bot_writes_rows) + hand_removals(history_rows, sheet_rows)
     used = set(consumed)
     newly: set = set()
     results = []
