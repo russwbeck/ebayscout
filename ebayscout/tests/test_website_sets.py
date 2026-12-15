@@ -371,7 +371,7 @@ def test_internal_sets_route_checks_internal_auth_first():
 
 
 def test_crawl_command_routes_sets_before_lot_count():
-    body = _fn("handle_crawl_command")
+    body = _fn("_crawl_dispatch")  # the one dispatcher for Slack and the app
     assert body.index("website_sets.parse_command(raw)") < body.index("n = int(raw)")
     assert "_start_website_sets_sync(" in body
 
