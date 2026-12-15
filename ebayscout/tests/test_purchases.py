@@ -430,7 +430,7 @@ def test_a_failed_page_fails_the_pull_instead_of_writing_part_of_it():
 # --- main.py wiring ------------------------------------------------------------------
 
 def test_crawl_reads_the_purchases_form_before_a_lot_count():
-    body = _fn("handle_crawl_command")
+    body = _fn("_crawl_dispatch")  # the one dispatcher for Slack and the app
     assert body.index("purchases.parse_command(raw)") < body.index("n = int(raw)")
     assert "_start_purchases_pull(ack, days, purchases_err)" in body
 

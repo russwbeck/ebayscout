@@ -101,6 +101,18 @@ reviews buttonmatcher archived too.
 
 ---
 
+## 2026-12-15 — `/crawl` from the dealer app
+
+`POST /internal/app_crawl` (`X-Pipeline-Secret` or the internal secret,
+`_operator_request_ok`) takes `{"text": ...}`, the same text as Slack's
+`/crawl`, and runs it through `_crawl_dispatch`, the one dispatcher both now
+share. It only starts the run, as Slack's does, and returns the first reply
+as `{"reply": ...}`; the report goes to `#ebay-checker`. buttonmatcher's Admin
+tab calls it (its REFERENCE.md, "One call goes the other way"). Tests:
+`tests/test_app_crawl.py`.
+
+---
+
 ## 2026-12-15 — the operator's own sales go to the app
 
 When the daily sold check sees a sale by an account in `EBAYSCOUT_OWN_SELLERS`

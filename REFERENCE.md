@@ -101,7 +101,13 @@ no auto-confirm, and with the sale on the lot to prefill "I sold these". `200 {"
 itself (the ⏭️ "Button, skip" and 🚫 "Not a button" answers on an eBay lot's count prompt), takes the
 per-process `X-Internal-Secret`, and ebayscout never calls it.
 
-**Nothing goes the other way.** buttonmatcher does not call ebayscout. The two meet in the Logger
+**One call goes the other way** (2026-12-15): the app's Admin tab **eBay Crawl** panel
+(`POST /api/admin/crawl`, admin only) posts `{"text": ...}` to ebayscout's
+`/internal/app_crawl` with `X-Pipeline-Secret`. ebayscout runs it through the same dispatcher as
+Slack's `/crawl` (`_crawl_dispatch`: a number, `sold`, `purchases`, `seller`, `titles`, `sets`),
+which only starts the run and returns its first reply; the report goes to `#ebay-checker` and the
+lots come back through the handoff above. buttonmatcher's URL for it is `EBAYSCOUT_URL` (default the
+`ebay-scout` service URL). Nothing else goes that way. The two meet in the Logger
 workbook: `price_log` (ebayscout writes `seller`, `handoff` and `relist` rows, and `scan` rows
 only from its frozen CLIP scan; buttonmatcher writes the `scan` rows of a handed-over lot once the
 operator finishes it, `scout` rows for other Scout lots, and `scout_sold` rows) and `match_log` /

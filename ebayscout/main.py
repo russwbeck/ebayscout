@@ -591,7 +591,13 @@ def handle_crawl_command(ack, body):
     requires an ack within 3s, so we validate + ack immediately and kick the
     heavy run via /internal/crawl through the load balancer (CPU-funded request).
     """
-    raw = (body.get("text") or "").strip()
+    _crawl_dispatch((body.get("text") or "").strip(), ack)
+
+
+def _crawl_dispatch(raw: str, ack) -> None:
+    """Read one `/crawl` command and start it, answering through ``ack(text)``.
+    The Slack command and the dealer app (/internal/app_crawl) both come here,
+    so a command means the same thing from either."""
     cap = config.CRAWL_MAX_LOTS_CAP
     is_purchases, days, purchases_err = purchases.parse_command(raw)
     if is_purchases:
@@ -659,6 +665,29 @@ def handle_crawl_command(ack, body):
                 pass
 
     threading.Thread(target=_kick, daemon=True).start()
+
+
+@flask_app.route("/internal/app_crawl", methods=["POST"])
+def internal_app_crawl():
+    """A `/crawl` command from buttonmatcher's dealer app (Admin tab,
+    2026-12-15).  Body ``{"text": "<what follows /crawl>"}``; answers
+    ``{"reply": "<what Slack would have said>"}`` once the command has been
+    read and, when valid, started: the run itself goes on exactly as from
+    Slack (its own /internal/* request) and reports to #ebay-checker.
+    Auth: X-Pipeline-Secret (buttonmatcher holds it) or an internal call."""
+    if not _operator_request_ok(request):
+        return jsonify({"status": "forbidden"}), 403
+    data = request.get_json(silent=True) or {}
+    raw = str(data.get("text") or "").strip()[:200]
+    replies: list[str] = []
+
+    def _ack(text=None, **_kw):
+        if text:
+            replies.append(str(text))
+
+    _crawl_dispatch(raw, _ack)
+    print(f">>> APP_CRAWL: {raw!r} from the app", flush=True)
+    return jsonify({"reply": "\n".join(replies) or "Started."}), 200
 
 
 def _start_title_recovery(ack) -> None:
