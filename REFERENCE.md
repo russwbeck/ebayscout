@@ -88,6 +88,15 @@ Timeout 90 s on ebayscout's side.
   back on the next run); it writes a `handoff` row to `price_log` with `run_id`
   `handoff-<daily|crawl>-<job_id>`.
 
+**A second call, for the operator's own sales (2026-12-15):** `POST <BUTTONMATCHER_URL>/internal/app_sold_lot`,
+same auth, timeout 120 s. ebayscout's daily sold check sends one per copy sold when the seller is
+in `EBAYSCOUT_OWN_SELLERS` (`sold_check.own_sale_payloads`). Body: `image_url`, `item_id`, `title`,
+`url`, `price`, `shipping`, `seller`, `condition`, `date` (sale date), `copy` (which copy of the
+listing, from 1). buttonmatcher builds app lot `sold-<item>-<copy>` in the Pin State inbox with
+no auto-confirm, and with the sale on the lot to prefill "I sold these". `200 {"lot_id", "kept"}`
+(`kept`: already there); anything else and ebayscout keeps the body in
+`ebay_scout/own_sold_to_app.json` for the next run.
+
 **`/internal/ebay_lot_label` is not part of the contract.** It is buttonmatcher's own call to
 itself (the ⏭️ "Button, skip" and 🚫 "Not a button" answers on an eBay lot's count prompt), takes the
 per-process `X-Internal-Secret`, and ebayscout never calls it.
@@ -153,6 +162,8 @@ Every environment variable this service's own code reads (grep of `os.environ` /
 |---|---|---|
 | `EBAYSCOUT_SKIP_RELISTS` | on | Skip lots recognised as relists. `0`: hand them over again |
 | `EBAYSCOUT_SOLD_CHECK` | on | Daily sold-status check via Trading API `GetItem` at the end of `/run-scan`. `0`: off |
+| `EBAYSCOUT_OWN_SELLERS` | `wearepinstate` | The operator's own eBay account(s), comma-separated. Their sales also go to buttonmatcher's app inbox, one lot per copy, to confirm by hand and take off the inventory |
+| `EBAYSCOUT_OWN_SOLD_TO_APP` | on | Sends those sales to the app. `0`: off (the sold rows are still written) |
 | `DAILY_PIPELINE_FEED` | on | The daily run hands lots to buttonmatcher. `0`: the frozen CLIP scan |
 | `BUTTONMATCHER_URL` | buttonmatcher's Cloud Run URL (`yolo_test.py`) | Where the handoff goes |
 | `PIPELINE_SHARED_SECRET` | empty | The secret sent as `X-Pipeline-Secret` to buttonmatcher, and accepted from the operator on `/run-scan` and `/test-clip` |

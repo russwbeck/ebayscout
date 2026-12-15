@@ -101,6 +101,25 @@ reviews buttonmatcher archived too.
 
 ---
 
+## 2026-12-15 — the operator's own sales go to the app
+
+When the daily sold check sees a sale by an account in `EBAYSCOUT_OWN_SELLERS`
+(default `wearepinstate`; add `pinstate` there if the account is renamed), it
+writes the sold rows as before and also sends each copy sold to buttonmatcher
+(`POST /internal/app_sold_lot`, REFERENCE.md). There it is a Scout lot in the
+Pin State inbox, `sold-<item>-<copy>`, with every button left to confirm by
+hand (a removal has no undo, and the taps are training data). "I sold these"
+on that lot logs the sale with the confirmed buttons, which supersedes the
+automatic row, and takes the buttons off the inventory sheet. What
+buttonmatcher does not take waits in `ebay_scout/own_sold_to_app.json` for the
+next run. Off: `EBAYSCOUT_OWN_SOLD_TO_APP=0`.
+
+Known limit: `price_log.log_sale` keeps one live sale per item number, so a
+multi-quantity listing's second copy supersedes the first copy's rows. That
+was already so for the automatic rows.
+
+---
+
 ## 2026-12-06 — automatic daily sold check (`sold_check.py`, `/crawl sold`)
 
 Runs at the end of the plain daily 9 AM `/run-scan` (off switch:
