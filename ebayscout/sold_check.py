@@ -476,6 +476,11 @@ def evaluate_item(
             "buttons": sum((candidate.get("counts") or {}).values()),
             "quantity_sold": cur_sold,
             "delta_sold": cur_sold - prev_sold,
+            # for own_sale_payloads: the operator's own sale goes to the app
+            "picture_url": status.get("picture_url") or "",
+            "shipping": status.get("shipping"),
+            "condition": status.get("condition") or candidate.get("condition") or "",
+            "date": resolve_sale_date(status.get("end_time") or "", today),
         }
         return "sold", rows, new_state, info
 
@@ -492,6 +497,40 @@ def evaluate_item(
         "quantity_sold": max(cur_sold, prev_sold),
         "last_checked": today_str,
     }, None
+
+
+OWN_SOLD_PENDING_BLOB = "ebay_scout/own_sold_to_app.json"
+APP_SOLD_ENDPOINT = "/internal/app_sold_lot"
+
+
+def is_own_seller(seller, own_sellers) -> bool:
+    """True when ``seller`` is one of the operator's own eBay accounts."""
+    return bool(seller) and str(seller).strip().lower() in own_sellers
+
+
+def own_sale_payloads(info: dict, own_sellers) -> list[dict]:
+    """Bodies for buttonmatcher's /internal/app_sold_lot, one per copy sold
+    since the last check, when the sale is the operator's own (2026-12-15):
+    each copy is its own lot to confirm by hand and take off the inventory.
+    Empty for anyone else's sale, or with no photo to build the lot from."""
+    if not info or not is_own_seller(info.get("seller"), own_sellers):
+        return []
+    if not info.get("picture_url"):
+        return []
+    cur = int(info.get("quantity_sold") or 0)
+    delta = max(1, int(info.get("delta_sold") or 1))
+    return [{
+        "image_url": info["picture_url"],
+        "item_id": info.get("ebay_id"),
+        "title": info.get("title"),
+        "url": info.get("url"),
+        "price": info.get("price"),
+        "shipping": info.get("shipping"),
+        "seller": info.get("seller"),
+        "condition": info.get("condition"),
+        "date": info.get("date"),
+        "copy": n,
+    } for n in range(max(1, cur - delta + 1), max(1, cur) + 1)]
 
 
 def summary_text(

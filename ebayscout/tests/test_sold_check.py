@@ -341,3 +341,38 @@ def test_main_wiring_contains_sold_check():
     assert '"/internal/sold"' in src
     assert "_check_sold_items(scheduled=True)" in src
     assert "config.SOLD_CHECK_ENABLED" in src
+
+
+def test_own_sale_goes_to_the_app_one_lot_per_copy():
+    """The operator's own sale (2026-12-15) becomes app lots to confirm by
+    hand; anyone else's sale does not."""
+    info = {"ebay_id": "327393880330", "title": "Season set", "url": "u",
+            "price": 12.0, "seller": "WeArePinState", "quantity_sold": 3,
+            "delta_sold": 2, "picture_url": "https://i.ebayimg.com/x.jpg",
+            "shipping": 4.0, "condition": "Used", "date": "2026-12-05"}
+    own = frozenset({"wearepinstate", "pinstate"})
+    payloads = sc.own_sale_payloads(info, own)
+    assert [p["copy"] for p in payloads] == [2, 3]
+    assert payloads[0]["image_url"] == "https://i.ebayimg.com/x.jpg"
+    assert payloads[0]["price"] == 12.0 and payloads[0]["date"] == "2026-12-05"
+    assert sc.own_sale_payloads({**info, "seller": "ronnyo"}, own) == []
+    assert sc.own_sale_payloads({**info, "picture_url": ""}, own) == []
+    single = sc.own_sale_payloads({**info, "quantity_sold": 1, "delta_sold": 1}, own)
+    assert [p["copy"] for p in single] == [1]
+
+
+def test_a_sale_carries_what_the_app_lot_needs():
+    today = datetime.date(2026, 12, 6)
+    status = sc.parse_item_status(_item_xml(price="12.00", status="Completed", qty_sold="1"))
+    status["picture_url"] = "https://i.ebayimg.com/x.jpg"
+    _, _, _, info = sc.evaluate_item("327393880330", {"counts": {}}, status, None, today)
+    assert info["picture_url"] == "https://i.ebayimg.com/x.jpg"
+    assert info["date"] == "2026-12-01"
+    assert "shipping" in info and "condition" in info
+
+
+def test_main_hands_own_sales_to_the_app():
+    src = open(os.path.join(ROOT, "ebayscout", "main.py"), encoding="utf-8").read()
+    assert "sc.own_sale_payloads(info, config.OWN_SELLERS)" in src
+    assert "_send_own_sales_to_app(own_new)" in src
+    assert "sc.OWN_SOLD_PENDING_BLOB" in src

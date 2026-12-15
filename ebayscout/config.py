@@ -339,6 +339,19 @@ DAILY_PIPELINE_N = 1000
 SOLD_CHECK_ENABLED = os.environ.get("EBAYSCOUT_SOLD_CHECK", "1").strip().lower() not in (
     "0", "false", "no", "off")
 
+# The operator's own eBay seller account(s), comma-separated (2026-12-15).
+# When the sold check sees one of these sell, each copy sold also goes to
+# buttonmatcher's app inbox (/internal/app_sold_lot) as a lot to confirm by
+# hand and take off the inventory sheet.  A rename is a config change:
+# EBAYSCOUT_OWN_SELLERS=wearepinstate,pinstate.  EBAYSCOUT_OWN_SOLD_TO_APP=0
+# turns the hand-over off (the sold rows are still written).
+OWN_SELLERS = frozenset(
+    s.strip().lower()
+    for s in os.environ.get("EBAYSCOUT_OWN_SELLERS", "wearepinstate").split(",")
+    if s.strip())
+OWN_SOLD_TO_APP = os.environ.get("EBAYSCOUT_OWN_SOLD_TO_APP", "1").strip().lower() not in (
+    "0", "false", "no", "off")
+
 # --- Year-augmented deep-crawl terms (on-demand /run-scan?year_crawl=1) ---
 # Base terms that get a year appended (e.g. "Penn State button 1982") for each
 # needed year. "Central Counties Bank" is omitted — it's yearless and covered by

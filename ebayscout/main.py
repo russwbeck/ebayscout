@@ -985,6 +985,7 @@ def _check_sold_items(scheduled=False) -> dict:
     sc = sold_check
     checked = ended_unsold = active = unavailable = 0
     sales: list[dict] = []
+    own_new: list[dict] = []
     error = None
     watch: dict = {}
     watch_blob = None
@@ -1058,6 +1059,8 @@ def _check_sold_items(scheduled=False) -> dict:
                               f"will retry next run.", flush=True)
                         continue
                 sales.append(info)
+                if config.OWN_SOLD_TO_APP:
+                    own_new.extend(sc.own_sale_payloads(info, config.OWN_SELLERS))
             elif action == "ended_unsold":
                 ended_unsold += 1
             else:
@@ -1080,6 +1083,8 @@ def _check_sold_items(scheduled=False) -> dict:
                 print(f"!!! SOLD CHECK: failed to save {sc.WATCH_BLOB}: {exc}",
                       flush=True)
 
+    own_note = _send_own_sales_to_app(own_new) if config.OWN_SOLD_TO_APP else ""
+
     print(f">>> SOLD CHECK: checked={checked} sold={len(sales)} "
           f"ended_unsold={ended_unsold} active={active} "
           f"unavailable={unavailable} error={error}", flush=True)
@@ -1087,7 +1092,7 @@ def _check_sold_items(scheduled=False) -> dict:
         try:
             notifier.send_text(_slack_token, _channel_id, sc.summary_text(
                 checked, sales, ended_unsold, active, unavailable,
-                error=error, scheduled=scheduled))
+                error=error, scheduled=scheduled) + own_note)
         except Exception as exc:
             print(f"!!! SOLD CHECK: Slack summary failed: {exc}", flush=True)
     if error:
@@ -1100,6 +1105,53 @@ def _check_sold_items(scheduled=False) -> dict:
         "active": active,
         "unavailable": unavailable,
     }
+
+
+def _send_own_sales_to_app(new_payloads) -> str:
+    """Hand each copy of the operator's own sale to buttonmatcher's app inbox
+    (sold_check.own_sale_payloads), with the ones an earlier run could not
+    hand over.  What buttonmatcher does not take (asleep, a failed photo) is
+    kept in GCS for the next run.  Returns a line for the Slack summary, or
+    "".  Never raises."""
+    from google.cloud import storage
+    sc = sold_check
+    pending, blob = [], None
+    try:
+        blob = storage.Client().bucket(config.BUCKET_NAME).blob(sc.OWN_SOLD_PENDING_BLOB)
+        if blob.exists():
+            pending = json.loads(blob.download_as_text()) or []
+    except Exception as exc:
+        print(f"!!! OWN SOLD: could not read {sc.OWN_SOLD_PENDING_BLOB}: {exc}", flush=True)
+    todo = list(pending) + list(new_payloads or [])
+    if not todo:
+        return ""
+    sent, waiting = [], []
+    for body in todo:
+        try:
+            resp = requests.post(
+                yolo_test.buttonmatcher_url() + sc.APP_SOLD_ENDPOINT, json=body,
+                headers={"X-Pipeline-Secret": _PIPELINE_SHARED_SECRET}, timeout=120)
+            ok = resp.status_code == 200
+            if not ok:
+                print(f"!!! OWN SOLD: buttonmatcher refused {body.get('item_id')} "
+                      f"copy {body.get('copy')}: {resp.status_code} {resp.text[:200]}",
+                      flush=True)
+        except Exception as exc:
+            print(f"!!! OWN SOLD: {body.get('item_id')}: {exc}", flush=True)
+            ok = False
+        (sent if ok else waiting).append(body)
+    if blob is not None and (pending or waiting):
+        try:
+            blob.upload_from_string(json.dumps(waiting, indent=1),
+                                    content_type="application/json")
+        except Exception as exc:
+            print(f"!!! OWN SOLD: could not save {sc.OWN_SOLD_PENDING_BLOB}: {exc}",
+                  flush=True)
+    print(f">>> OWN SOLD: {len(sent)} sent to the app, {len(waiting)} waiting", flush=True)
+    note = f"\n📲 {len(sent)} of your own sale(s) sent to the app to confirm" if sent else ""
+    if waiting:
+        note += f"\n⚠️ {len(waiting)} of your own sale(s) not handed to the app yet; retried next run"
+    return note
 
 
 @flask_app.route("/internal/purchases", methods=["POST"])
