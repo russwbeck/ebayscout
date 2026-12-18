@@ -1,4 +1,4 @@
-# eBay Scout — Session Handoff (latest entry 2026-11-11)
+# eBay Scout — Session Handoff (latest entry 2026-12-18)
 
 Purpose: orient a fresh session fast. **Read "Where things stand" first**;
 the dated entries below it are the log, newest first, and an older entry can
@@ -98,6 +98,39 @@ reviews buttonmatcher archived too.
    still ships; deleting it is the next cleanup if the operator wants it gone.
 5. Nothing else is pending: buttonmatcher's `HANDOFF.md` is where the matching
    work (twin ladder, shadows, detector retrain) is tracked.
+
+---
+
+## 2026-12-18 — eBay retires Trading API `GetOrders` on 2027-06-30: `/crawl purchases` must move
+
+eBay's developer notice (received 2026-12-18) deprecates five Trading API
+calls: GetOrders, GetItemTransactions, CompleteSale, AddOrder and SendInvoice.
+Responses start carrying deprecation warnings in January 2027, and the calls
+fail from **2027-06-30**. The replacements eBay names are the Order API, the
+Item Commitment API, the Purchase Quote API, the Fulfillment API and the
+Feedback API (REST or the eBay Graph API).
+
+What this repo calls:
+- **GetOrders** (`OrderRole=Buyer`) in `purchases.py`, via
+  `ebay_client.get_purchases`: `/crawl purchases` and the Monday pull at the
+  end of the 9 AM scan, which keep the Logger's `purchases` tab current. This
+  is the only affected call. buttonmatcher calls none of the five.
+- **GetItem** (`shipping_backfill.py`, `sold_check.py`) is not on the list.
+
+To do before June 2027:
+1. Read eBay's Modern APIs Migration Guide and find which replacement returns
+   the account's **buyer-side** order history (most of the new order APIs are
+   seller-side; eBay's pages are blocked from the session container, so the
+   operator pastes the relevant section).
+2. Check whether the app's keys need a new OAuth scope in the developer
+   portal; `EBAY_USER_TOKEN` is an Auth'n'Auth / Trading token today.
+3. Port `purchases.request_xml` / `parse_page` to it, keeping the tab's
+   `HEADER`, the merge by `line_item_id`, and the operator columns.
+
+Fallback if no replacement covers buyer history: the monthly email pull
+(`tools/email_sales.py`, 2026-11-11) already captures every purchase with its
+totals and photo, so `purchases` can be filled from it alone, losing only the
+automatic Monday refresh.
 
 ---
 
