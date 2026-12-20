@@ -1,0 +1,15 @@
+﻿*Action(SiteID=US|Country=US|Currency=USD|Version=1193|CC=UTF-8),ItemID,Relationship,RelationshipDetails,CustomLabel,*StartPrice,*Quantity
+Revise,267770621727,,"Button=Complete 2000 Season Set (12 buttons);Southern Cal Can't;No Free Launch Here;All Bark And No Bite;Lions Gitt itt Done;Outta Luck-Eyes;Take The Steam Out;www.go-pher-it.psu;ill-advised;Indi-gestion;Fowled Out;Ann Arbor, Who's She?;MSU- Green With Envy",,,
+,,Variation,Button=Complete 2000 Season Set (12 buttons),SET-2000,15.00,2
+,,Variation,Button=Southern Cal Can't,PIN-2000-01,3.75,5
+,,Variation,Button=No Free Launch Here,PIN-2000-02,3.75,5
+,,Variation,Button=All Bark And No Bite,PIN-2000-03,3.75,5
+,,Variation,Button=Lions Gitt itt Done,PIN-2000-04,3.75,5
+,,Variation,Button=Outta Luck-Eyes,PIN-2000-05,3.75,5
+,,Variation,Button=Take The Steam Out,PIN-2000-06,3.75,5
+,,Variation,Button=www.go-pher-it.psu,PIN-2000-07,3.75,5
+,,Variation,Button=ill-advised,PIN-2000-08,3.75,5
+,,Variation,Button=Indi-gestion,PIN-2000-09,3.75,5
+,,Variation,Button=Fowled Out,PIN-2000-10,3.75,5
+,,Variation,"Button=Ann Arbor, Who's She?",PIN-2000-11,3.75,5
+,,Variation,Button=MSU- Green With Envy,PIN-2000-12,3.75,5
