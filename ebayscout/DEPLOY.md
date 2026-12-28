@@ -256,7 +256,7 @@ gcloud run deploy ebay-scout \
 
 ---
 
-## Create the Cloud Scheduler Trigger (daily 9 AM ET)
+## Create the Cloud Scheduler Trigger (daily 9 AM ET, 7 PM ET)
 The scheduler calls the service's `/run-scan` endpoint, which runs the daily
 hand-off to buttonmatcher synchronously and returns 200 when it finishes
 (`DAILY_PIPELINE_FEED=1`, the default; `0` runs the frozen CLIP scan).
@@ -272,7 +272,7 @@ gcloud run services add-iam-policy-binding ebay-scout \
 
 gcloud scheduler jobs create http ebay-scout-daily \
   --location=us-east1 \
-  --schedule="0 9 * * *" \
+  --schedule="0 9,19 * * *" \
   --time-zone="America/New_York" \
   --uri="${SERVICE_URL}/run-scan" \
   --http-method=POST \
@@ -340,8 +340,8 @@ the sheet's `Photo URL` column.
 
 ### Triggers
 No extra Cloud Scheduler job is needed — it piggybacks on the existing daily
-9 AM ET `ebay-scout-daily` scan:
-1. **Daily (9 AM ET):** runs automatically at the end of every plain live
+9 AM ET, 7 PM ET `ebay-scout-daily` scan:
+1. **Daily (9 AM ET, 7 PM ET):** runs automatically at the end of every plain live
    `/run-scan`, quiet in Slack unless a season's website status/price/URL
    changes or an error occurs.
 2. **Slack on demand:** `/crawl sets dry` (preview rows + skipped titles,
@@ -494,7 +494,7 @@ re-scan):
 ```bash
 curl -X POST "${SERVICE_URL}/run-scan?year_crawl=1" -H "$TOKEN"   # 1. exact years (tightest)
 curl -X POST "${SERVICE_URL}/run-scan?era_crawl=1"  -H "$TOKEN"   # 2. Mellon + Citizens (broad)
-# 3. the daily 9am general scan covers everything else + Central Counties
+# 3. the daily 9am and 7pm general scans cover everything else + Central Counties
 ```
 
 ---
