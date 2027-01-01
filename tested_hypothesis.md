@@ -2199,3 +2199,61 @@ to quote is the second.
 labeled training example for the learned-detection track* — is accrual, not a
 rate, and that gate belongs to **C5** (the label harvester). B23's rate
 question is answered; C5 carries the accrual.
+
+## 13.8 Text-variant match shadow (front A2) — REFUTED at quorum
+
+**2027-01-01**, BigQuery export (`match_log` 16,729 / `confirm_log` 12,812),
+`tools/shadow_quorum.py a2 --replay`: **647 / 250** punctuated-pun
+confirmations (205 human-confirmed, 184 distinct pun slogans; 2,392 total
+confirmations on variant crops).
+
+While truth at #1 rose `578 → 593` (7 brought onto the board), it **failed
+both hard gates**:
+
+- **12 correct-#1 demotions** (gate required 0)
+- **3 WRONG new autos** vs 24 correct (gate required 0 wrong):
+  - `1991 They're Barely Cats!` (`0.834` live #1, right) → `1991 Collar the 'cats` (`0.853`/`0.852`, **×2**: `643df0f4 #12`, `6946b12f #12`)
+  - `1993 PSU-Dances With Wolves` (`0.835` live #1, right) → `1979 We Are Penn State 1979 Nittany Lions [WVU] October 27` (`0.954`, truth dropped to rank 5: `f24e3d54 #5`)
+- **15 autos lost** across 8 distinct slogans.
+
+None of the 3 wrong new autos are in `tests/fixtures/answer_errors/manifest.json`.
+The clean 2026-09-07 read (`n=64`, 0 demotions, 0 wrong, 0 lost) did not hold
+at scale. `BUTTONMATCHER_VARIANT_SHADOW` now defaults to `0` (`variant_top_json`
+keeps its column position and writes `[]`).
+
+## 13.9 Within-year slogan margin (front A7) — CONFIRMED (withhold-only at 0.05)
+
+**2027-01-01**, BigQuery export, after fixing `MACHINE_PREFIXES` in
+`tools/shadow_quorum.py` to exclude `app_auto` and `audit_*`:
+**1,472 / 250** strict human-confirmed within-year rows (`8,539` machine rows,
+`180` human rows below `0.05`, `61` distinct years).
+
+Replay on human rows only (`n=1,472`, `507` would auto-confirm; live #1 wrong
+on `375`):
+
+| `M` | WRONG autos withheld | Correct autos lost |
+|---|---:|---:|
+| `0.002 / 0.005 / 0.01` | 0 | 0 |
+| `0.02` | 2 | 2 |
+| `0.03` | 3 | 2 |
+| **`0.05`** | **7** | **2** |
+
+Shipped withhold-only as the `within_year_margin` guard in `auto_gate.py`
+(`BUTTONMATCHER_WITHIN_YEAR_MARGIN=0.05`, `0` disables).
+
+## 13.10 No-flip auto-unlock shadow (front A5) — DECIDED-HOLD / RETIRED
+
+**2027-01-01**, Cloud Run `NOFLIP_UNLOCK_SHADOW` logs (Dec 3–12, **70**
+events, stopped firing after traffic moved to the Pin State app), joined to
+`match_log` / `confirm_log`:
+
+- **69 / 70** matched with `confirm_log` (1 unconfirmed).
+- **69 / 69 exact right (year + slogan)** — and **all 69 were already
+  auto-confirmed by `auto_ocr`**.
+- **0 human rows**, **0 marginal net-new autos**.
+
+The shadow adds no coverage beyond `auto_ocr` and produces zero human-confirmed
+rows to price its error cost. `NOFLIP_GAP`, `NOFLIP_OVERALL`,
+`noflip_unlock_shadow()`, and its caller/tests were removed.
+
+
