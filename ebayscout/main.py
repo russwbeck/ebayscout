@@ -362,6 +362,32 @@ def _run_scan_authorized(req) -> bool:
             and _scheduler_token_ok(auth.split(" ", 1)[1], req.host))
 
 
+def _should_run_daily_housekeeping(now_utc: datetime.datetime | None = None) -> tuple[bool, str]:
+    """Return ``(should_run, reason)`` for once-daily ``/run-scan`` hooks
+    (``sold_check``, ``website_sets``, Monday ``purchases``).
+
+    Cloud Scheduler runs ``/run-scan`` at 09:00 and 19:00 ``America/New_York``.
+    Running the ~12-minute ``sold_check`` twice a day wastes Cloud Run compute
+    and Trading API calls, so housekeeping only runs when Eastern local time is
+    before ``config.DAILY_HOUSEKEEPING_BEFORE_HOUR`` (default 15 = 3:00 PM ET).
+    """
+    if getattr(config, "DAILY_HOUSEKEEPING_EVERY_RUN", False):
+        return True, "DAILY_HOUSEKEEPING_EVERY_RUN=1"
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=datetime.timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+        et_now = now.astimezone(ZoneInfo("America/New_York"))
+    except Exception:
+        # Fallback to EST (UTC-5) if system tzdata is unavailable
+        et_now = now.astimezone(datetime.timezone(datetime.timedelta(hours=-5)))
+    cutoff = int(getattr(config, "DAILY_HOUSEKEEPING_BEFORE_HOUR", 15))
+    if et_now.hour < cutoff:
+        return True, f"morning ET window ({et_now.strftime('%H:%M %Z')} < {cutoff:02d}:00)"
+    return False, f"evening ET window ({et_now.strftime('%H:%M %Z')} >= {cutoff:02d}:00)"
+
+
 @flask_app.route("/run-scan", methods=["POST"])
 def run_scan():
     """
@@ -463,20 +489,26 @@ def run_scan():
             remaining = _run_daily_scan(ignore_seen=ignore_seen, dry_run=dry_run_param,
                                         year_crawl=year_crawl, era_crawl=era_crawl,
                                         limit=limit, hunt_ids=hunt_ids)
-        # Mondays, the plain scheduled scan also pulls the operator's purchases
-        # (operator, 2026-10-04): still inside this request, so it keeps the CPU.
-        # A manual variant (?year_crawl, ?limit, …) or a dry run never does.
+        # Once-daily housekeeping (2027-01-01): with Cloud Scheduler on
+        # `0 9,19 * * *` (America/New_York), only run the piggybacked hooks
+        # (Monday purchases, sold_check ~12 min, website_sets sync) on the
+        # morning ET scan so the 19:00 ET scan finishes in ~1 min.
+        # Manual triggers (/crawl sold, /crawl sets, /crawl purchases,
+        # POST /sync-sets) are unaffected.
         plain_run = not (year_crawl or era_crawl or hunt_ids or ignore_seen or limit)
         dry = config.DRY_RUN if dry_run_param is None else dry_run_param
-        if purchases_day and plain_run and not dry:
-            _pull_purchases(purchases.MAX_DAYS, scheduled=True)
-        if plain_run and not dry and config.SOLD_CHECK_ENABLED:
-            _check_sold_items(scheduled=True)
-        # Keep the dedicated Website Sets sheet in step with active
-        # wearepinstate season sets (and alert Slack if the website needs an update).
         if plain_run and not dry:
-            _sync_website_sets(seller=config.WEBSITE_SETS_SELLER,
-                               dry_run=False, scheduled=True)
+            run_hk, hk_why = _should_run_daily_housekeeping()
+            if run_hk:
+                if purchases_day:
+                    _pull_purchases(purchases.MAX_DAYS, scheduled=True)
+                if config.SOLD_CHECK_ENABLED:
+                    _check_sold_items(scheduled=True)
+                _sync_website_sets(seller=config.WEBSITE_SETS_SELLER,
+                                   dry_run=False, scheduled=True)
+            else:
+                print(f">>> SCAN: skipping once-daily housekeeping ({hk_why}).",
+                      flush=True)
     finally:
         _scan_lock.release()
 

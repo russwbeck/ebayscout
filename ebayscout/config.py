@@ -352,6 +352,23 @@ OWN_SELLERS = frozenset(
 OWN_SOLD_TO_APP = os.environ.get("EBAYSCOUT_OWN_SOLD_TO_APP", "1").strip().lower() not in (
     "0", "false", "no", "off")
 
+# Once-daily housekeeping gate (2027-01-01): with Cloud Scheduler running twice
+# daily (0 9,19 * * * America/New_York), piggybacked housekeeping hooks
+# (sold_check ~12 min, website_sets sync, Monday purchases) only run during the
+# morning ET window (hour < DAILY_HOUSEKEEPING_BEFORE_HOUR, default 15 = 3 PM ET)
+# so the 19:00 ET evening scan finishes in ~1 min.
+# Set EBAYSCOUT_DAILY_HOUSEKEEPING_EVERY_RUN=1 to run them on every /run-scan.
+try:
+    DAILY_HOUSEKEEPING_BEFORE_HOUR = int(
+        os.environ.get("EBAYSCOUT_HOUSEKEEPING_BEFORE_HOUR", "15")
+    )
+except (TypeError, ValueError):
+    DAILY_HOUSEKEEPING_BEFORE_HOUR = 15
+DAILY_HOUSEKEEPING_EVERY_RUN = (
+    os.environ.get("EBAYSCOUT_DAILY_HOUSEKEEPING_EVERY_RUN", "0").strip().lower()
+    in ("1", "true", "yes", "on")
+)
+
 # --- Year-augmented deep-crawl terms (on-demand /run-scan?year_crawl=1) ---
 # Base terms that get a year appended (e.g. "Penn State button 1982") for each
 # needed year. "Central Counties Bank" is omitted — it's yearless and covered by
